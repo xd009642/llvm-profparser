@@ -212,6 +212,35 @@ fn check_matches() {
     }
 }
 
+/// Repeated mappings of a function must contribute its profile counts only once.
+#[test]
+fn duplicate_object_preserves_coverage() {
+    let dir = get_project_dir("cov");
+    let profile = parse(dir.join("simple_project.profraw")).expect("valid fixture profile");
+    let objects = [dir.join("simple_project"), dir.join("simple_project")];
+    let report = |objects: &[PathBuf]| {
+        CoverageMapping::new(objects, &profile, false)
+            .expect("valid fixture mapping")
+            .generate_report()
+            .expect("fixture report should generate")
+    };
+    let once = report(&objects[..1]);
+    let twice = report(&objects);
+
+    assert!(once.files.values().any(|result| result.max_hits() > 0));
+    assert_eq!(twice.files.len(), once.files.len());
+    for (path, expected) in once.files {
+        let actual = &twice.files[&path];
+        assert_eq!(actual.hits, expected.hits, "{}", path.display());
+        assert_eq!(
+            actual.hits_by_function,
+            expected.hits_by_function,
+            "{}",
+            path.display()
+        );
+    }
+}
+
 /// WebAssembly objects store LLVM coverage data in custom sections. The parser should read those
 /// sections through the object crate and map the resulting profile counts back to Rust source
 /// lines.

@@ -5,11 +5,13 @@ use crate::util::*;
 use anyhow::{bail, Result};
 use nom::error::Error as NomError;
 use object::{Endian, Endianness, Object, ObjectSection, ReadCache, ReadRef, Section};
+use rustc_hash::FxHashSet;
 use std::borrow::Cow;
 use std::convert::TryInto;
 use std::error::Error;
 use std::fmt;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use tracing::{debug, error, trace, warn};
@@ -21,11 +23,10 @@ use tracing::{debug, error, trace, warn};
 ///
 /// So what the LLVM one has that this one doesn't yet:
 ///
-/// 1. DenseMap<size_t, DenseSet<size_t>> RecordProvenance
-/// 2. std::vector<FunctionRecord> functions (this is probably taken straight from
+/// 1. std::vector<FunctionRecord> functions (this is probably taken straight from
 /// InstrumentationProfile
-/// 3. DenseMap<size_t, SmallVector<unsigned, 0>> FilenameHash2RecordIndices
-/// 4. Vec<Pair<String, u64>> FuncHashMismatches
+/// 2. DenseMap<size_t, SmallVector<unsigned, 0>> FilenameHash2RecordIndices
+/// 3. Vec<Pair<String, u64>> FuncHashMismatches
 #[derive(Debug)]
 pub struct CoverageMapping<'a> {
     profile: Cow<'a, InstrumentationProfile>,
@@ -165,7 +166,7 @@ impl<'a> CoverageMapping<'a> {
         P: FnMut(&[PathBuf]) -> bool,
     {
         let mut report = CoverageReport::default();
-        //let base_region_ids = info.get_simple_counters(self.profile);
+        let mut seen_functions = FxHashSet::default();
 
         for result in self.mapping_info_iter() {
             let info = result?;
@@ -190,6 +191,10 @@ impl<'a> CoverageMapping<'a> {
                     Some(paths) => &*paths,
                     None => continue,
                 };
+                if !seen_functions.insert(function_mapping_key(func, paths)) {
+                    continue;
+                }
+
                 let function_name = info
                     .prof_names
                     .get(&func.header.name_hash)
@@ -331,6 +336,20 @@ impl<'a> CoverageMapping<'a> {
             })
             .map(|(_, result)| result)
     }
+}
+
+/// A shared function can appear in objects with different filename tables.
+/// Combine its profile identity with just the source files mapped by its regions.
+fn function_mapping_key(func: &FunctionRecordV3, paths: &[PathBuf]) -> (u64, u64, u64) {
+    let mut filenames = DefaultHasher::new();
+    for group in func.regions.chunk_by(|a, b| a.file_id == b.file_id) {
+        paths[group[0].file_id].hash(&mut filenames);
+    }
+    (
+        func.header.name_hash,
+        func.header.fn_hash,
+        filenames.finish(),
+    )
 }
 
 fn parse_coverage_mapping<'data, R: ReadRef<'data>>(
@@ -707,6 +726,32 @@ mod tests {
         compute_hash, InstrProfRecord, NamedInstrProfRecord,
     };
     use std::sync::Arc;
+
+    /// Two binaries can assign different file IDs to a shared definition, while
+    /// identically named functions in different source files remain distinct.
+    #[test]
+    fn shared_function_identity_uses_resolved_source_paths() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/cov");
+        let profile = crate::parse(dir.join("simple_project.profraw")).expect("valid profile");
+        let mut info = read_object_file(
+            &dir.join("simple_project"),
+            profile.version().expect("fixture profile version"),
+        )
+        .expect("valid coverage mapping");
+        let mut func = info.cov_fun.pop().expect("fixture function");
+        let mut paths = info.get_files_from_id(func.header.filenames_ref);
+        let original = function_mapping_key(&func, &paths);
+
+        paths.insert(0, PathBuf::from("other.rs"));
+        func.header.filenames_ref = compute_hash("other file table");
+        for region in &mut func.regions {
+            region.file_id += 1;
+        }
+        assert_eq!(function_mapping_key(&func, &paths), original);
+
+        paths[func.regions[0].file_id] = PathBuf::from("different.rs");
+        assert_ne!(function_mapping_key(&func, &paths), original);
+    }
 
     /// Mapping counters belong to a structural version, not merely a function name.
     #[test]
