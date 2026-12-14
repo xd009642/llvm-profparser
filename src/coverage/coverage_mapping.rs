@@ -521,6 +521,8 @@ fn parse_mapping_regions<'a>(
     file_indices: &[u64],
     expressions: &mut Vec<Expression>,
 ) -> IResult<&'a [u8], Vec<CounterMappingRegion>> {
+    const GAP_REGION_BIT: u64 = 1 << 31;
+
     let mut mapping = vec![];
     for i in file_indices {
         let (data, regions_len) = parse_leb128(bytes)?;
@@ -593,8 +595,13 @@ fn parse_mapping_regions<'a>(
             let (data, delta_line) = parse_leb128(bytes)?;
             let (data, column_start) = parse_leb128(data)?;
             let (data, lines_len) = parse_leb128(data)?;
-            let (data, column_end) = parse_leb128(data)?;
+            let (data, mut column_end) = parse_leb128(data)?;
             bytes = data;
+
+            if column_end & GAP_REGION_BIT != 0 {
+                kind = RegionKind::Gap;
+                column_end &= !GAP_REGION_BIT;
+            }
 
             let (column_start, column_end) = if column_start == 0 && column_end == 0 {
                 (1usize, usize::MAX)
@@ -726,6 +733,23 @@ mod tests {
         compute_hash, InstrProfRecord, NamedInstrProfRecord,
     };
     use std::sync::Arc;
+
+    /// Clang marks the gap between an if condition and its body in the end column.
+    /// The body uses the same counter but remains a code region.
+    #[test]
+    fn gap_flag_is_removed_from_end_column() {
+        let bytes = [
+            2, // region count
+            5, 2, 13, 0, 0x8e, 0x80, 0x80, 0x80, 0x08, // gap 2:13..2:14
+            5, 0, 14, 2, 4, // code 2:14..4:4
+        ];
+        let (_, regions) =
+            parse_mapping_regions(&bytes, &[0], &mut vec![]).expect("valid mapping regions");
+        assert_eq!(regions[0].kind, RegionKind::Gap);
+        assert_eq!(regions[0].loc.column_end, 14);
+        assert_eq!(regions[1].kind, RegionKind::Code);
+        assert_eq!(regions[1].loc.column_end, 4);
+    }
 
     /// Two binaries can assign different file IDs to a shared definition, while
     /// identically named functions in different source files remain distinct.
