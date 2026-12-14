@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Duplicate function record objects causing lost coverage 
 - Counter section not in data record order caused incorrect parsing 
 - Fix gap regions being incorrectly decoded as code regions with invalid end columns. 
+- Fix loss of instrumentation flags when merging into an empty profile. 
 
 ## [0.16.0]
 ### Fixed

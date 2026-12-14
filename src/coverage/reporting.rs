@@ -77,12 +77,30 @@ impl CoverageResult {
             .or_insert(count);
     }
 
-    /// For line coverage just finds first region that mentions this line
+    /// Take the largest count among regions starting on this line and the
+    /// innermost region continuing from the preceding line.
     pub fn hits_for_line(&self, line: usize) -> Option<usize> {
-        self.hits
-            .iter()
-            .find(|(k, _)| k.line_start <= line && k.line_end >= line)
-            .map(|(_, v)| *v)
+        let mut wrapped = None;
+        let mut starting = None;
+        let mut previous_start = None;
+        for (loc, &count) in &self.hits {
+            if loc.line_start > line {
+                break;
+            }
+            // SourceLocation sorts by start, then end. At a shared start the
+            // first region still covering this line is the innermost one.
+            let start = (loc.line_start, loc.column_start);
+            if loc.line_end < line || previous_start == Some(start) {
+                continue;
+            }
+            previous_start = Some(start);
+            if loc.line_start == line {
+                starting = starting.max(Some(count));
+            } else {
+                wrapped = Some(count);
+            }
+        }
+        wrapped.max(starting)
     }
 }
 
@@ -134,6 +152,55 @@ impl FromStr for PathRemapping {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn region(start: (usize, usize), end: (usize, usize)) -> SourceLocation {
+        SourceLocation {
+            line_start: start.0,
+            column_start: start.1,
+            line_end: end.0,
+            column_end: end.1,
+        }
+    }
+
+    /// On a shared `} else {` line either branch may have the larger count.
+    #[test]
+    fn shared_line_uses_the_larger_branch_count() {
+        for (then_hits, else_hits) in [(0, 5), (5, 0), (2, 3)] {
+            let mut result = CoverageResult::default();
+            result.insert("f", region((1, 1), (3, 2)), then_hits);
+            result.insert("f", region((3, 3), (5, 2)), else_hits);
+
+            assert_eq!(result.hits_for_line(2), Some(then_hits));
+            assert_eq!(result.hits_for_line(3), Some(then_hits.max(else_hits)));
+            assert_eq!(result.hits_for_line(4), Some(else_hits));
+        }
+    }
+
+    /// The enclosing function's count must not override the branch active at line start.
+    #[test]
+    fn nested_branch_supplies_the_wrapped_count() {
+        let mut result = CoverageResult::default();
+        result.insert("f", region((1, 1), (7, 2)), 5);
+        result.insert("f", region((2, 10), (4, 4)), 2);
+        result.insert("f", region((4, 10), (6, 4)), 3);
+
+        assert_eq!(result.hits_for_line(3), Some(2));
+        assert_eq!(result.hits_for_line(4), Some(3));
+        assert_eq!(result.hits_for_line(7), Some(5));
+        assert_eq!(result.hits_for_line(8), None);
+    }
+
+    /// Regions sharing a start position enter the innermost region first.
+    #[test]
+    fn shorter_region_shadows_parent_with_same_start() {
+        let mut result = CoverageResult::default();
+        result.insert("f", region((1, 1), (5, 2)), 5);
+        result.insert("f", region((1, 1), (3, 2)), 0);
+
+        assert_eq!(result.hits_for_line(1), Some(0));
+        assert_eq!(result.hits_for_line(2), Some(0));
+        assert_eq!(result.hits_for_line(4), Some(5));
+    }
 
     #[test]
     fn strip_crate_hashes_normalizes_names_from_separate_compilations() {
