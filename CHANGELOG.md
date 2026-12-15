@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Decode coverage filenames using the object's coverage map version.
 - Return an error for path remappings without a destination.
 - Stop text profile comments at the first line ending or end of file.
+- Preserve all function versions sharing a name in indexed profiles.
 
 ## [0.16.0]
 ### Fixed

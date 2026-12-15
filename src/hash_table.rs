@@ -1,10 +1,14 @@
 use crate::instrumentation_profile::{types::*, ParseResult};
 use indexmap::IndexMap;
 use nom::{
+    bytes::complete::take,
+    combinator::{map_res, verify},
     error::{ErrorKind, ParseError, VerboseError, VerboseErrorKind},
+    multi::count,
     number::complete::*,
 };
 use std::borrow::Cow;
+use std::convert::TryFrom;
 use std::mem::size_of;
 use std::sync::Arc;
 use tracing::debug;
@@ -12,7 +16,7 @@ use tracing::debug;
 #[derive(Copy, Clone, Debug)]
 struct KeyDataLen {
     key_len: u64,
-    data_len: u64,
+    data_len: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -20,7 +24,7 @@ pub(crate) struct HashTable(pub IndexMap<(u64, u64, Arc<str>), InstrProfRecord>)
 
 fn read_key_data_len(input: &[u8]) -> ParseResult<'_, KeyDataLen> {
     let (bytes, key_len) = le_u64(input)?;
-    let (bytes, data_len) = le_u64(bytes)?;
+    let (bytes, data_len) = map_res(le_u64, usize::try_from)(bytes)?;
     let res = KeyDataLen { key_len, data_len };
     Ok((bytes, res))
 }
@@ -37,103 +41,35 @@ fn read_key(input: &[u8], key_len: usize) -> ParseResult<'_, Cow<'_, str>> {
     }
 }
 
-fn read_value(
-    version: u64,
-    mut input: &[u8],
-    data_len: usize,
-) -> ParseResult<'_, (u64, InstrProfRecord)> {
-    if data_len % 8 != 0 {
-        // Element is corrupted, it should be aligned
+fn read_record(version: u64, input: &[u8]) -> ParseResult<'_, (u64, InstrProfRecord)> {
+    let (input, hash) = le_u64(input)?;
+    let (input, counts_len) = map_res(le_u64, usize::try_from)(input)?;
+    if counts_len > input.len() / size_of::<u64>() {
         let errors = vec![(
             input,
-            VerboseErrorKind::Context("table data length is not 8 byte aligned"),
+            VerboseErrorKind::Context("hash_table value count length exceeds length of input"),
         )];
         return Err(nom::Err::Failure(VerboseError { errors }));
     }
-    if input.len() < data_len {
-        tracing::trace!("{} < {}", input.len(), data_len);
-        return Err(nom::Err::Failure(VerboseError::from_error_kind(
-            &input[input.len()..],
-            ErrorKind::Eof,
-        )));
-    }
-    let mut result = vec![];
-    let end_len = input.len() - data_len;
+    let (mut input, counts) = count(le_u64, counts_len)(input)?;
 
-    let expected_end = &input[data_len..];
-    let mut last_hash = 0;
-
-    while input.len() > end_len {
-        let (bytes, hash) = le_u64(input)?;
-        last_hash = hash;
-        if bytes.len() <= end_len {
-            break;
+    if version >= 14 {
+        // The bitmap and uniformity bits are packed byte arrays padded to word boundaries.
+        for _ in 0..2 {
+            let (bytes, len) = map_res(le_u64, usize::try_from)(input)?;
+            (input, _) = take(len.div_ceil(8).saturating_mul(8))(bytes)?;
         }
-        // This is only available for versions > v1. But as rust won't be going backwards to legacy
-        // versions it's a safe assumption.
-        let (bytes, counts_len) = le_u64(bytes)?;
-        if bytes.len() <= end_len {
-            break;
-        }
-        input = bytes;
-        if size_of::<u64>().saturating_mul(counts_len as usize) > input.len() {
-            let errors = vec![(
-                input,
-                VerboseErrorKind::Context("hash_table value count length exceeds length of input"),
-            )];
-            return Err(nom::Err::Failure(VerboseError { errors }));
-        }
-        let mut counts = Vec::with_capacity(counts_len as usize);
-        for _ in 0..counts_len {
-            let (bytes, count) = le_u64(input)?;
-            input = bytes;
-            counts.push(count);
-        }
-        result.push((hash, InstrProfRecord { counts, data: None }));
-        if input.len() <= end_len {
-            break;
-        }
-
-        if version > 10 {
-            let (bytes, bitmap_bytes) = le_u64(input)?;
-            input = bytes;
-            for _i in 0..bitmap_bytes {
-                let (bytes, _) = le_u64(input)?;
-                input = bytes;
-            }
-        }
-        // This should always be true
-        if version > 2 {
-            // If the version is > v2 then there can also be value profiling data so lets try and parse
-            // that now
-            let (bytes, total_size) = le_u32(input)?;
-            if bytes.len() <= end_len {
-                break;
-            }
-            let (bytes, num_value_kinds) = le_u32(bytes)?;
-            // Here it's just less than because we don't need to read anything else so if it's equal to
-            // we're good
-            if bytes.len() < end_len {
-                break;
-            }
-            input = bytes;
-            let value_prof_data = ValueProfData {
-                total_size,
-                num_value_kinds,
-            };
-            if value_prof_data.num_value_kinds > 0 && version > 2 {
-                // If we actually want to change data in future get result.last_mut() and change it
-                // there
-                break;
-            }
-        }
+    } else if version >= 11 {
+        // Older bitmaps store each byte in a separate word.
+        let (bytes, len) = map_res(le_u64, usize::try_from)(input)?;
+        (input, _) = take(len.saturating_mul(8))(bytes)?;
     }
-    if result.is_empty() {
-        result.push((last_hash, InstrProfRecord::default()));
+    if version >= 3 {
+        // TotalSize includes the eight-byte value profile header, even with no value kinds.
+        let (_, total_size) = verify(le_u32, |size: &u32| *size >= 8)(input)?;
+        (input, _) = take(total_size as usize)(input)?;
     }
-    input = expected_end;
-    assert!(!result.is_empty());
-    Ok((input, result.remove(0)))
+    Ok((input, (hash, InstrProfRecord { counts, data: None })))
 }
 
 impl HashTable {
@@ -185,10 +121,22 @@ impl HashTable {
             let (bytes, lens) = read_key_data_len(bytes)?;
             let (bytes, key) = read_key(bytes, lens.key_len as usize)?;
             debug!("lengths: {:?} and key: {}", lens, key);
-            let (bytes, (hash, value)) = read_value(version, bytes, lens.data_len as usize)?;
-            debug!("hash: {}, value: {:?}", hash, value);
-            self.0
-                .insert((hash, name_hash, Arc::from(key.as_ref())), value);
+            if lens.data_len == 0 || lens.data_len % 8 != 0 {
+                let errors = vec![(
+                    bytes,
+                    VerboseErrorKind::Context("expected nonempty, 8-byte aligned table data"),
+                )];
+                return Err(nom::Err::Failure(VerboseError { errors }));
+            }
+            // An entry counts one name, with a record for each structural hash.
+            let (bytes, mut records) = take(lens.data_len)(bytes)?;
+            let name: Arc<str> = Arc::from(key.as_ref());
+            while !records.is_empty() {
+                let (rest, (hash, value)) = read_record(version, records)?;
+                debug!("hash: {}, value: {:?}", hash, value);
+                self.0.insert((hash, name_hash, name.clone()), value);
+                records = rest;
+            }
             assert!(num_entries > 0);
             num_entries -= 1;
 
