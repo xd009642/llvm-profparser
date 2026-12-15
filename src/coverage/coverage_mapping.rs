@@ -372,9 +372,9 @@ fn parse_coverage_mapping<'data, R: ReadRef<'data>>(
             let hash = md5::compute(&data[16..(filename_data_len as usize + 16)]);
             let hash = endian.read_u64(hash.0[..8].try_into().unwrap());
 
-            //let bytes = &data[16..(16 + filename_data_len as usize)];
             let bytes = &data[16..];
-            let (bytes, file_strings) = parse_path_list(bytes, version)
+            // Keep both encodings relative until get_files_from_id resolves the table.
+            let (bytes, file_strings) = parse_path_list_impl(bytes, version, false)
                 .map_err(|_: nom::Err<NomError<_>>| SectionReadError::InvalidPathList)?;
             result.insert(hash, file_strings);
             let read_len = data_len - bytes.len();
@@ -733,6 +733,40 @@ mod tests {
         compute_hash, InstrProfRecord, NamedInstrProfRecord,
     };
     use std::sync::Arc;
+
+    /// An absolute source in the middle of a table never changes the compilation directory.
+    #[test]
+    fn relative_files_use_the_compilation_directory() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let external = root.join("library/core/src/fmt.rs");
+        let mut info = CoverageMappingInfo {
+            cov_map: FxHashMap::default(),
+            cov_fun: vec![],
+            prof_counts: None,
+            prof_data: None,
+            prof_names: FxHashMap::default(),
+        };
+        for dir in [PathBuf::from("."), PathBuf::from("work"), root.join("work")] {
+            info.cov_map.insert(
+                1,
+                vec![
+                    dir.clone(),
+                    "src/lib.rs".into(),
+                    external.clone(),
+                    "src/main.rs".into(),
+                ],
+            );
+            assert_eq!(
+                info.get_files_from_id(1),
+                [
+                    dir.clone(),
+                    dir.join("src/lib.rs"),
+                    external.clone(),
+                    dir.join("src/main.rs"),
+                ]
+            );
+        }
+    }
 
     /// Clang marks the gap between an if condition and its body in the end column.
     /// The body uses the same counter but remains a code region.
