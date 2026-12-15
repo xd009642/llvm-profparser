@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Return an error when parsing a truncated raw profile.
 - Decode coverage filenames using the object's coverage map version.
 - Return an error for path remappings without a destination.
+- Stop text profile comments at the first line ending or end of file.
 
 ## [0.16.0]
 ### Fixed

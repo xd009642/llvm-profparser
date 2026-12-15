@@ -3,7 +3,7 @@ use crate::instrumentation_profile::{InstrProfReader, ParseResult};
 use nom::branch::alt;
 use nom::bytes::complete::{tag, tag_no_case, take_until, take_while1};
 use nom::character::{
-    complete::{line_ending, one_of},
+    complete::{line_ending, not_line_ending, one_of},
     is_digit, is_hex_digit,
 };
 use nom::combinator::eof;
@@ -69,12 +69,7 @@ fn strip_whitespace(s: &[u8]) -> ParseResult<'_, ()> {
 }
 
 fn strip_comments(s: &[u8]) -> ParseResult<'_, ()> {
-    delimited(
-        tag(b"#"),
-        alt((take_until("\r"), take_until("\n"))),
-        line_ending,
-    )(s)
-    .map(|(b, _)| (b, ()))
+    delimited(tag(b"#"), not_line_ending, alt((line_ending, eof)))(s).map(|(b, _)| (b, ()))
 }
 
 fn skip_to_content(s: &[u8]) -> ParseResult<'_, ()> {
@@ -383,6 +378,30 @@ mod tests {
         let comment = b"# I am a comment\n";
         let (bytes, _) = strip_comments(comment).unwrap();
         assert_eq!(bytes.len(), 0);
+    }
+
+    /// A later CRLF must not extend an LF comment across intervening records.
+    #[test]
+    fn comments_stop_at_the_first_line_ending() {
+        for separator in ["# d\r\n", ""] {
+            let text = format!("# c\nfoo\n1\n1\n5\n\n{separator}bar\r\n2\r\n1\r\n7\r\n");
+            let profile = crate::parse_bytes(text.as_bytes()).expect("mixed line endings");
+            let records: Vec<_> = profile
+                .records()
+                .iter()
+                .map(|r| (r.name(), r.counts()))
+                .collect();
+            assert_eq!(records, [(Some("foo"), &[5][..]), (Some("bar"), &[7][..])]);
+        }
+    }
+
+    /// The last comment can end at EOF without a trailing newline.
+    #[test]
+    fn final_comment_without_newline() {
+        let profile =
+            crate::parse_bytes(b"foo\n1\n1\n5\n# last comment").expect("valid trailing comment");
+        assert_eq!(profile.records().len(), 1);
+        assert_eq!(profile.records()[0].name(), Some("foo"));
     }
 
     #[test]
