@@ -121,20 +121,18 @@ impl FromStr for PathRemapping {
     type Err = RemappingParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let paths: Vec<&str> = s.split(',').collect();
-
-        if paths.is_empty() {
-            Err(Self::Err::EmptyRemapping)
-        } else if paths.len() > 2 {
+        let (source, dest) = s.split_once(',').unwrap_or((s, ""));
+        if dest.contains(',') {
             Err(Self::Err::TooManyPaths)
-        } else if paths[0].is_empty() {
+        } else if source.is_empty() {
             Err(Self::Err::MissingSourcePath)
-        } else if paths[1].is_empty() {
+        } else if dest.is_empty() {
             Err(Self::Err::MissingDestinationPath)
         } else {
-            let source = PathBuf::from(paths[0]);
-            let dest = PathBuf::from(paths[1]);
-            Ok(Self { source, dest })
+            Ok(Self {
+                source: source.into(),
+                dest: dest.into(),
+            })
         }
     }
 }
@@ -237,6 +235,21 @@ mod tests {
         );
     }
 
+    /// A source on its own has the same missing destination as a trailing comma.
+    #[test]
+    fn invalid_path_remappings_report_the_missing_or_extra_path() {
+        use RemappingParseError::*;
+
+        for (input, error) in [
+            ("/old/path", MissingDestinationPath),
+            ("/old/path,", MissingDestinationPath),
+            (",/new/path", MissingSourcePath),
+            ("a,b,c", TooManyPaths),
+        ] {
+            assert_eq!(input.parse::<PathRemapping>(), Err(error), "{input:?}");
+        }
+    }
+
     #[test]
     fn report_remapping() {
         let mut report = CoverageReport::default();
@@ -249,10 +262,7 @@ mod tests {
             CoverageResult::default(),
         );
 
-        let remapping = PathRemapping {
-            source: PathBuf::from("/root/src"),
-            dest: PathBuf::from("/home/me/src"),
-        };
+        let remapping = "/root/src,/home/me/src".parse().expect("valid path pair");
 
         report.apply_remapping(&remapping);
 

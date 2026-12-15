@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve the instrumentation level when parsing `:not_entry_first`.
 - Return an error when parsing a truncated raw profile.
 - Decode coverage filenames using the object's coverage map version.
+- Return an error for path remappings without a destination.
 
 ## [0.16.0]
 ### Fixed
