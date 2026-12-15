@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Return an error for path remappings without a destination.
 - Stop text profile comments at the first line ending or end of file.
 - Preserve all function versions sharing a name in indexed profiles.
+- Preserve coverage and name-hash lookups for profiles built with `push_record`.
 
 ## [0.16.0]
 ### Fixed

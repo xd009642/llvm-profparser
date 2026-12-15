@@ -405,7 +405,7 @@ where
                 };
                 debug!("Parsed record: {:?} {:?} {:?}", name, hash, record);
 
-                result.push_record(NamedInstrProfRecord {
+                result.push_record_without_symtab(NamedInstrProfRecord {
                     name,
                     name_hash,
                     hash,

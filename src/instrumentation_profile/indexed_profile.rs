@@ -194,9 +194,6 @@ impl InstrProfReader for IndexedInstrProf {
         profile.reserve_records(table.0.len());
         profile.symtab.names.reserve(table.0.len());
         for ((hash, name_hash, name), v) in &table.0 {
-            profile
-                .symtab
-                .add_func_name_with_hash(name.clone(), *name_hash);
             let record = NamedInstrProfRecord {
                 name: Some(name.clone()),
                 name_hash: Some(*name_hash),

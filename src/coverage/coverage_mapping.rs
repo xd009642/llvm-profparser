@@ -754,6 +754,37 @@ mod tests {
         }
     }
 
+    /// Copying individual records must preserve coverage without a duplicate to trigger merging.
+    #[test]
+    fn pushed_records_preserve_coverage() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/cov");
+        let objects = [dir.join("simple_project")];
+        let parsed = crate::parse(dir.join("simple_project.profraw")).expect("valid profile");
+        let mut built = InstrumentationProfile::new(
+            parsed.version(),
+            false,
+            parsed.is_ir_level_profile(),
+            false,
+        );
+        for record in parsed.records() {
+            built.push_record(record.clone());
+        }
+
+        let report = |profile: &InstrumentationProfile| {
+            CoverageMapping::new(&objects, profile, false)
+                .expect("valid profile")
+                .generate_report()
+                .expect("valid coverage mapping")
+        };
+        let expected = report(&parsed);
+        assert!(expected.files.values().any(|file| file.max_hits() > 0));
+        let actual = report(&built);
+        assert_eq!(actual.files.len(), expected.files.len());
+        for (path, file) in expected.files {
+            assert_eq!(actual.files[&path].hits, file.hits, "{}", path.display());
+        }
+    }
+
     /// A text profile has no format version but still supplies counters for the object.
     #[test]
     fn coverage_uses_counters_from_text_profiles() {

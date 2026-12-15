@@ -231,7 +231,7 @@ impl InstrProfReader for TextInstrProf {
                 data,
             };
             let name = std::str::from_utf8(name).map(Arc::<str>::from).ok();
-            result.push_record(NamedInstrProfRecord {
+            result.push_record_without_symtab(NamedInstrProfRecord {
                 name: name.clone(),
                 name_hash: name.as_ref().map(|name| compute_hash(name.as_bytes())),
                 hash: Some(hash),

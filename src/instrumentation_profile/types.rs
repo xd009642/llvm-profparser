@@ -187,7 +187,16 @@ impl InstrumentationProfile {
         &self.records
     }
 
+    /// Appends a record without merging counts and indexes its name hash when supplied.
     pub fn push_record(&mut self, record: NamedInstrProfRecord) {
+        if let (Some(name), Some(hash)) = (&record.name, record.name_hash) {
+            self.symtab.add_func_name_with_hash(name.clone(), hash);
+        }
+        self.push_record_without_symtab(record);
+    }
+
+    /// Raw and text readers and profile merges manage their own symbol table entries.
+    pub(super) fn push_record_without_symtab(&mut self, record: NamedInstrProfRecord) {
         if let Some(name) = record.name.as_ref() {
             self.record_key_lookup
                 .insert((name.clone(), record.hash), self.records.len());
@@ -287,7 +296,7 @@ impl InstrumentationProfile {
                     return;
                 }
             }
-            self.push_record(record.clone());
+            self.push_record_without_symtab(record.clone());
         }
     }
 
@@ -772,6 +781,21 @@ mod tests {
                 data: None,
             },
         }
+    }
+
+    /// Name-hash lookup follows the latest version while coverage can select either layout.
+    #[test]
+    fn pushed_records_are_indexed_by_name_hash() {
+        let mut profile = InstrumentationProfile::default();
+        let first = record(7, &[2, 0]);
+        let second = record(8, &[5]);
+        profile.push_record(first.clone());
+        profile.push_record(second.clone());
+
+        let hash = compute_hash("function");
+        assert_eq!(profile.find_record_by_hash(hash), Some(&second));
+        assert_eq!(profile.find_record_by_hashes(hash, 7), Some(&first));
+        assert_eq!(profile.find_record_by_hashes(hash, 8), Some(&second));
     }
 
     /// Normalization combines duplicate contributions independent of ordering.
