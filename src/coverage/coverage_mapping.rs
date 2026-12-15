@@ -554,7 +554,11 @@ fn parse_mapping_regions<'a>(
                 } else {
                     let shifted_counter = raw_header >> Counter::ENCODING_TAG_AND_EXP_REGION_BITS;
                     match shifted_counter.try_into() {
-                        Ok(RegionKind::Code) | Ok(RegionKind::Skipped) => {}
+                        Ok(RegionKind::Code) => {}
+                        Ok(RegionKind::Skipped) => {
+                            kind = RegionKind::Skipped;
+                            counter = Counter::default();
+                        }
                         Ok(RegionKind::Branch) => {
                             kind = RegionKind::Branch;
                             let (data, c1) = parse_leb128(bytes)?;
@@ -871,6 +875,22 @@ mod tests {
             assert_eq!(result.hits_for_line(2), Some(10));
             assert_eq!(result.hits[&regions[2].loc], 3);
         }
+    }
+
+    /// Clang emits a skipped region for an #if 0 block inside an instrumented function.
+    #[test]
+    fn skipped_region_inside_function() {
+        let bytes = [
+            2, // region count
+            1, 1, 16, 6, 2, // function body at 1:16..7:2
+            16, 1, 1, 3, 7, // #if 0 through #endif at 2:1..5:7
+        ];
+        let (_, regions) =
+            parse_mapping_regions(&bytes, &[0], &mut vec![]).expect("valid mapping regions");
+        assert_eq!(regions[0].kind, RegionKind::Code);
+        assert_eq!(regions[0].count, Counter::instrumentation(0));
+        assert_eq!(regions[1].kind, RegionKind::Skipped);
+        assert_eq!(regions[1].count, Counter::default());
     }
 
     /// Clang marks the gap between an if condition and its body in the end column.

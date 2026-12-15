@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Accept colons in indirect call target names in text profiles.
 - Account for record padding in 32-bit raw profiles through version 8.
 - Preserve the function hash when setting the context-sensitive flag.
+- Decode skipped coverage regions such as `#if 0` blocks as `RegionKind::Skipped`.
 
 ## [0.16.0]
 ### Fixed
