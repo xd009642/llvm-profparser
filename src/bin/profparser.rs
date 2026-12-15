@@ -1,8 +1,9 @@
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use clap::Parser;
 use llvm_profparser::instrumentation_profile::summary::*;
 use llvm_profparser::instrumentation_profile::types::*;
 use llvm_profparser::*;
+use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::path::PathBuf;
@@ -330,15 +331,71 @@ impl ShowCommand {
 }
 
 impl MergeCommand {
-    fn run(&self) -> Result<()> {
-        assert!(
-            !self.input.is_empty(),
+    fn merge(&self) -> Result<InstrumentationProfile> {
+        ensure!(
+            !self.input.is_empty() || !self.weighted_input.is_empty(),
             "No input files selected. See merge --help"
         );
-        let profile = merge_profiles(&self.input)?;
+        let mut merged = merge_profiles(&self.input)?;
+        if self.weighted_input.is_empty() {
+            return Ok(merged);
+        }
+
+        // In-memory merge only warns about incompatible counters. File merges
+        // must reject a mismatched layout for the same structural version.
+        let mut layouts = FxHashMap::default();
+        let mut check_layouts = |profile: &InstrumentationProfile| -> Result<()> {
+            for record in profile.records() {
+                if let Some(name) = &record.name {
+                    let len = record.counts().len();
+                    let previous = layouts.entry((name.clone(), record.hash)).or_insert(len);
+                    ensure!(
+                        *previous == len,
+                        "counter count mismatch for function {name}"
+                    );
+                }
+            }
+            Ok(())
+        };
+        check_layouts(&merged)?;
+        for (weight, path) in &self.weighted_input {
+            let input = parse(path)?;
+            check_layouts(&input)?;
+            // Merge once to carry over profile metadata, then add the remaining
+            // contributions in one pass regardless of the weight.
+            merged.merge(&input);
+            if *weight > 1 {
+                for record in input.records() {
+                    let mut extra = record.clone();
+                    scale_counts(&mut extra.record, weight - 1);
+                    merged.merge_record(&extra);
+                }
+            }
+        }
+        Ok(merged)
+    }
+
+    fn run(&self) -> Result<()> {
+        let profile = self.merge()?;
         // Now to write it out?
         println!("{:#?}", profile);
         Ok(())
+    }
+}
+
+fn scale_counts(record: &mut InstrProfRecord, weight: u64) {
+    for count in &mut record.counts {
+        *count = count.saturating_mul(weight);
+    }
+    if let Some(data) = &mut record.data {
+        for observation in data
+            .indirect_callsites
+            .iter_mut()
+            .chain(&mut data.mem_op_sizes)
+            .flatten()
+        {
+            observation.count = observation.count.saturating_mul(weight);
+        }
     }
 }
 
@@ -370,6 +427,66 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn merge_inputs(inputs: &[&str]) -> Result<InstrumentationProfile> {
+        let args = ["profparser", "-o", "-"];
+        MergeCommand::try_parse_from(args.iter().chain(inputs).copied())
+            .expect("valid merge arguments")
+            .merge()
+    }
+
+    /// The two foo fixtures contain [1, 2, 3] and [7, 5, 3] for the same function.
+    #[test]
+    fn merge_applies_each_input_weight() {
+        let a = "tests/data/profdata/llvm-17/foo3-1.proftext";
+        let b = "tests/data/profdata/llvm-17/foo3-2.proftext";
+        let twice_a = format!("2,{a}");
+        let thrice_b = format!("3,{b}");
+        let max_a = format!("{},{a}", u64::MAX);
+        for (inputs, expected) in [
+            (vec!["-i", a, "--weighted-input", &thrice_b], [22, 17, 12]),
+            (vec!["--weighted-input", &twice_a], [2, 4, 6]),
+            (vec!["--weighted-input", &max_a], [u64::MAX; 3]),
+            (
+                vec!["--weighted-input", &twice_a, "--weighted-input", &thrice_b],
+                [23, 19, 15],
+            ),
+        ] {
+            let profile = merge_inputs(&inputs).expect("compatible input profiles");
+            let foo = profile.find_record_by_name("foo").expect("merged foo");
+            assert_eq!(foo.counts(), expected, "{inputs:?}");
+        }
+    }
+
+    /// A weighted input must pass the same counter layout check as an ordinary input.
+    #[test]
+    fn incompatible_weighted_input_is_rejected() {
+        let error = merge_inputs(&[
+            "-i",
+            "tests/data/profdata/llvm-17/counter-mismatch-2.proftext",
+            "--weighted-input",
+            "2,tests/data/profdata/llvm-17/counter-mismatch-3.proftext",
+        ])
+        .expect_err("different counter layouts for foo");
+        assert!(error.to_string().contains("counter count mismatch"));
+    }
+
+    /// A weight scales observation counts and leaves the observed memory sizes intact.
+    #[test]
+    fn weighted_observations_keep_their_values() {
+        let profile = merge_inputs(&[
+            "--weighted-input",
+            "3,tests/data/profdata/duplicate-value-sites.proftext",
+        ])
+        .expect("compatible value sites");
+        let foo = profile.find_record_by_name("foo").expect("merged foo");
+        let data = foo.record.data.as_ref().expect("memory size observations");
+        let observations: Vec<_> = data.mem_op_sizes[0]
+            .iter()
+            .map(|v| (v.value, v.count))
+            .collect();
+        assert_eq!(observations, [(8, 24), (16, 21)]);
+    }
 
     #[test]
     fn weight_arg_parsing() {

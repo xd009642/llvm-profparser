@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve all function versions sharing a name in indexed profiles.
 - Preserve coverage and name-hash lookups for profiles built with `push_record`.
 - Accept a final text profile header tag without a trailing newline.
+- Apply `--weighted-input` in `profparser merge` with or without ordinary inputs.
 
 ## [0.16.0]
 ### Fixed
