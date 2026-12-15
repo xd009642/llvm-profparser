@@ -130,9 +130,7 @@ impl<'a> CoverageMapping<'a> {
         profile: &'a InstrumentationProfile,
         allow_parsing_failures: bool,
     ) -> Result<Self> {
-        // Text profiles have no version and index symbols by structural hash.
-        // Normalization also indexes them by the name hash used in coverage maps.
-        let profile = if profile.version().is_none() || profile.has_duplicate_records() {
+        let profile = if profile.has_duplicate_records() {
             Cow::Owned(profile.clone().normalize()?)
         } else {
             Cow::Borrowed(profile)

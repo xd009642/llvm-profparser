@@ -195,7 +195,7 @@ impl InstrumentationProfile {
         self.push_record_without_symtab(record);
     }
 
-    /// Raw and text readers and profile merges manage their own symbol table entries.
+    /// The raw reader and profile merges manage their own symbol table entries.
     pub(super) fn push_record_without_symtab(&mut self, record: NamedInstrProfRecord) {
         if let Some(name) = record.name.as_ref() {
             self.record_key_lookup

@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Accept a final text profile header tag without a trailing newline.
 - Apply `--weighted-input` in `profparser merge` with or without ordinary inputs.
 - Exclude branch outcomes from condition execution counts in coverage reports.
+- Index text profile symbols by name hash to preserve distinct functions.
 
 ## [0.16.0]
 ### Fixed

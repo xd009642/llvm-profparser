@@ -224,15 +224,12 @@ impl InstrProfReader for TextInstrProf {
                 data,
             };
             let name = std::str::from_utf8(name).map(Arc::<str>::from).ok();
-            result.push_record_without_symtab(NamedInstrProfRecord {
-                name: name.clone(),
-                name_hash: name.as_ref().map(|name| compute_hash(name.as_bytes())),
+            result.push_record(NamedInstrProfRecord {
+                name_hash: name.as_deref().map(compute_hash),
+                name,
                 hash: Some(hash),
                 record,
             });
-            if let Some(name) = name {
-                result.symtab.names.insert(hash, name);
-            }
             input = match skip_to_content(bytes) {
                 Ok((bytes, _)) => bytes,
                 Err(_) => &bytes[(bytes.len())..],
@@ -417,15 +414,33 @@ mod tests {
         assert_eq!(profile.records()[0].name(), Some("foo"));
     }
 
+    /// Functions with the same control flow can share a structural hash.
+    #[test]
+    fn text_symbols_are_keyed_by_name_hash() {
+        let text = b":ir\nfoo\n10\n1\n5\n\nfoo2\n10\n1\n7\n\nmain\n16650\n1\n2\n";
+        let profile = crate::parse_bytes(text).expect("valid text profile");
+        assert_eq!(profile.symtab.len(), 3);
+        for (name, hash, count) in [("foo", 10, 5), ("foo2", 10, 7), ("main", 16650, 2)] {
+            let name_hash = compute_hash(name);
+            assert_eq!(profile.symtab.get(name_hash), Some(name));
+            let record = profile
+                .find_record_by_hash(name_hash)
+                .expect("named record");
+            assert_eq!(record.name(), Some(name));
+            assert_eq!(record.hash, Some(hash));
+            assert_eq!(record.counts(), &[count]);
+        }
+    }
+
     #[test]
     fn simple_hex_parse() {
         let simple = "main\n0x0\n1\n100";
-        let (_buf, report) = TextInstrProf::parse_bytes(simple.as_bytes()).unwrap();
+        let (_buf, report) = TextInstrProf::parse_bytes(simple.as_bytes()).expect("valid hex hash");
 
         assert_eq!(report.get_level(), InstrumentationLevel::FrontEnd);
         assert_eq!(report.records().len(), 1);
         assert_eq!(report.symtab.len(), 1);
-        assert_eq!(report.symtab.get(0), Some("main"));
+        assert_eq!(report.symtab.get(compute_hash("main")), Some("main"));
 
         let rec = &report.records()[0];
 
