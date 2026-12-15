@@ -2,7 +2,7 @@ use crate::coverage::reporting::*;
 use crate::coverage::*;
 use crate::instrumentation_profile::types::*;
 use crate::util::*;
-use anyhow::{bail, Result};
+use anyhow::Result;
 use nom::error::Error as NomError;
 use object::{Endian, Endianness, Object, ObjectSection, ReadCache, ReadRef, Section};
 use rustc_hash::FxHashSet;
@@ -32,7 +32,6 @@ pub struct CoverageMapping<'a> {
     profile: Cow<'a, InstrumentationProfile>,
     object_files: &'a [PathBuf],
     allow_parsing_failures: bool,
-    version: u64,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -63,7 +62,13 @@ impl fmt::Display for SectionReadError {
 
 impl Error for SectionReadError {}
 
-pub fn read_object_file(object: &Path, version: u64) -> Result<CoverageMappingInfo> {
+/// Read coverage mappings using the format versions stored in the object.
+/// The profile version argument is retained for compatibility and ignored.
+pub fn read_object_file(object: &Path, _version: u64) -> Result<CoverageMappingInfo> {
+    read_mapping_info(object)
+}
+
+fn read_mapping_info(object: &Path) -> Result<CoverageMappingInfo> {
     // I believe vnode sections added by llvm are unnecessary
 
     let binary_data = ReadCache::new(BufReader::new(fs::File::open(object)?));
@@ -96,7 +101,7 @@ pub fn read_object_file(object: &Path, version: u64) -> Result<CoverageMappingIn
     let cov_map = object_file
         .section_by_name("__llvm_covmap")
         .or(object_file.section_by_name(".lcovmap"))
-        .map(|x| parse_coverage_mapping(object_file.endianness(), &x, version))
+        .map(|x| parse_coverage_mapping(object_file.endianness(), &x))
         .ok_or(SectionReadError::MissingSection(LlvmSection::CoverageMap))??;
 
     debug!("Parsed covmap section: {:?}", cov_map);
@@ -125,12 +130,9 @@ impl<'a> CoverageMapping<'a> {
         profile: &'a InstrumentationProfile,
         allow_parsing_failures: bool,
     ) -> Result<Self> {
-        let version = match profile.version() {
-            Some(v) => v,
-            None => bail!("Invalid profile instrumentation, no version number provided"),
-        };
-
-        let profile = if profile.has_duplicate_records() {
+        // Text profiles have no version and index symbols by structural hash.
+        // Normalization also indexes them by the name hash used in coverage maps.
+        let profile = if profile.version().is_none() || profile.has_duplicate_records() {
             Cow::Owned(profile.clone().normalize()?)
         } else {
             Cow::Borrowed(profile)
@@ -139,7 +141,6 @@ impl<'a> CoverageMapping<'a> {
             profile,
             object_files,
             allow_parsing_failures,
-            version,
         })
     }
 
@@ -326,7 +327,7 @@ impl<'a> CoverageMapping<'a> {
     pub fn mapping_info_iter(&self) -> impl Iterator<Item = Result<CoverageMappingInfo>> + '_ {
         self.object_files
             .iter()
-            .map(move |object| (object, read_object_file(object, self.version)))
+            .map(|object| (object, read_mapping_info(object)))
             .skip_while(move |(object, result)| match result {
                 Err(ref e) if !self.allow_parsing_failures => {
                     error!("{} couldn't be interpreted: {}", object.display(), e);
@@ -355,7 +356,6 @@ fn function_mapping_key(func: &FunctionRecordV3, paths: &[PathBuf]) -> (u64, u64
 fn parse_coverage_mapping<'data, R: ReadRef<'data>>(
     endian: Endianness,
     section: &Section<'data, '_, R>,
-    version: u64,
 ) -> Result<FxHashMap<u64, Vec<PathBuf>>, SectionReadError> {
     if let Ok(mut data) = section.data() {
         let mut result = FxHashMap::default();
@@ -367,15 +367,17 @@ fn parse_coverage_mapping<'data, R: ReadRef<'data>>(
             // Read the length of the affixed string that contains encoded coverage mapping data (now 0
             // as not in this header)
             debug_assert_eq!(endian.read_i32(data[8..12].try_into().unwrap()), 0);
-            let _format_version = endian.read_i32(data[12..16].try_into().unwrap());
+            let format_version =
+                endian.read_u32(data[12..16].try_into().expect("four version bytes"));
 
             let hash = md5::compute(&data[16..(filename_data_len as usize + 16)]);
             let hash = endian.read_u64(hash.0[..8].try_into().unwrap());
 
             let bytes = &data[16..];
             // Keep both encodings relative until get_files_from_id resolves the table.
-            let (bytes, file_strings) = parse_path_list_impl(bytes, version, false)
-                .map_err(|_: nom::Err<NomError<_>>| SectionReadError::InvalidPathList)?;
+            let (bytes, file_strings) =
+                parse_path_list_impl(bytes, format_version.into(), false)
+                    .map_err(|_: nom::Err<NomError<_>>| SectionReadError::InvalidPathList)?;
             result.insert(hash, file_strings);
             let read_len = data_len - bytes.len();
             let padding = if !bytes.is_empty() && (read_len & 0x07) != 0 {
@@ -733,6 +735,44 @@ mod tests {
         compute_hash, InstrProfRecord, NamedInstrProfRecord,
     };
     use std::sync::Arc;
+
+    /// The object owns the filename encoding, independent of the profile used for counts.
+    #[test]
+    fn coverage_filenames_are_independent_of_profile_version() {
+        let object = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/cov/simple_project");
+        let expected = read_object_file(&object, 8).expect("valid coverage mapping");
+        for file in ["src/lib.rs", "src/unused.rs"] {
+            assert!(expected
+                .cov_map
+                .values()
+                .flatten()
+                .any(|p| p.ends_with(file)));
+        }
+        for version in [1, 2, 4] {
+            let info = read_object_file(&object, version).expect("valid coverage mapping");
+            assert_eq!(info.cov_map, expected.cov_map);
+        }
+    }
+
+    /// A text profile has no format version but still supplies counters for the object.
+    #[test]
+    fn coverage_uses_counters_from_text_profiles() {
+        let objects = [Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/cov/simple_project")];
+        let profile = crate::parse_bytes(
+            b"_RNvCsfLp1rpBGC7M_14simple_project15branch_test_one\n0xbb0488a626862285\n3\n5\n0\n0\n",
+        )
+        .expect("valid text profile");
+        let report = CoverageMapping::new(&objects, &profile, false)
+            .expect("text profile should support coverage")
+            .generate_report()
+            .expect("valid coverage mapping");
+        let (_, result) = report
+            .files
+            .iter()
+            .find(|(path, _)| path.ends_with("src/lib.rs"))
+            .expect("mapped library source");
+        assert_eq!(result.hits_for_line(4), Some(5));
+    }
 
     /// An absolute source in the middle of a table never changes the compilation directory.
     #[test]
