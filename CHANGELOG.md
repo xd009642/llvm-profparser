@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Exclude branch outcomes from condition execution counts in coverage reports.
 - Index text profile symbols by name hash to preserve distinct functions.
 - Resolve relative coverage paths consistently in compressed and uncompressed filename lists.
+- Parse indirect call and memory operation value sites in raw profiles.
 
 ## [0.16.0]
 ### Fixed
