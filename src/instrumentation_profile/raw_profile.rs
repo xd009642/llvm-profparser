@@ -4,7 +4,7 @@ use core::hash::Hash;
 use nom::bytes::complete::take;
 use nom::error::{ErrorKind, ParseError};
 use nom::lib::std::ops::RangeFrom;
-use nom::number::streaming::{u16 as nom_u16, u32 as nom_u32, u64 as nom_u64};
+use nom::number::complete::{u16 as nom_u16, u32 as nom_u32, u64 as nom_u64};
 use nom::number::Endianness;
 use nom::{Err, InputIter, InputLength, Slice};
 use std::convert::TryInto;
@@ -371,18 +371,18 @@ where
                 input = bytes;
             }
 
-            let end_length = input.len() - header.names_len as usize;
+            let (bytes, mut names_section) = take(header.names_len as usize)(input)?;
             // The linker can reorder records independently of the names, even
             // when both sections have the same number of entries. NameRef uses
             // the first eight MD5 bytes as a little-endian u64 on every target.
-            while input.len() > end_length {
-                let (new_bytes, names) = parse_string_ref(input)?;
+            while !names_section.is_empty() {
+                let (rest, names) = parse_string_ref(names_section)?;
                 debug!(
                     "Complete names string: '{}'. Read {} bytes",
                     names,
-                    input.len() - new_bytes.len()
+                    names_section.len() - rest.len()
                 );
-                input = new_bytes;
+                names_section = rest;
                 for name in names.split(INSTR_PROF_NAME_SEP) {
                     debug!("Symbol name parsed: '{}'", name);
                     result
@@ -391,7 +391,7 @@ where
                 }
             }
             let padding = get_num_padding_bytes(header.names_len);
-            let (bytes, _) = take(padding)(input)?;
+            let (bytes, _) = take(padding)(bytes)?;
             input = bytes;
             for ((data, _), mut record) in data_section.iter().zip(counters.drain(..)) {
                 let (bytes, _) =
@@ -593,6 +593,23 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Once the magic identifies a raw profile, a short read anywhere in this
+    /// single-profile fixture must return an error.
+    #[test]
+    fn truncated_raw_profile_returns_error() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/profdata/llvm-15/basic.profraw");
+        let bytes = std::fs::read(path).expect("read raw profile fixture");
+        crate::parse_bytes(&bytes).expect("complete raw profile");
+        for len in 8..bytes.len() {
+            assert!(
+                crate::parse_bytes(&bytes[..len]).is_err(),
+                "prefix length {}",
+                len
+            );
+        }
+    }
 
     /// A linker can reorder data records independently of the names section.
     /// Two structural versions can also share a NameRef while another name is unused.

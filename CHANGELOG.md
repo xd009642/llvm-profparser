@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve function names in big-endian raw profiles with unused symbols.
 - Match raw profile records to function names by hash regardless of order.
 - Preserve the instrumentation level when parsing `:not_entry_first`.
+- Return an error when parsing a truncated raw profile.
 
 ## [0.16.0]
 ### Fixed
