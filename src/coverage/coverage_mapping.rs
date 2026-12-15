@@ -208,11 +208,7 @@ impl<'a> CoverageMapping<'a> {
 
                 for region in func.regions.iter().filter(|x| !x.count.is_expression()) {
                     let count = region_ids.get(&region.count).copied().unwrap_or_default();
-                    let result = report
-                        .files
-                        .entry(paths[region.file_id].clone())
-                        .or_default();
-                    result.insert(function_name, region.loc.clone(), count as usize);
+                    report.insert_region(paths, function_name, region, count);
                 }
 
                 let mut pending_exprs = vec![];
@@ -244,11 +240,7 @@ impl<'a> CoverageMapping<'a> {
                             for expr_region in func.regions.iter().filter(|x| {
                                 x.count.is_expression() && x.count.id == expr_index as u64
                             }) {
-                                let result = report
-                                    .files
-                                    .entry(paths[expr_region.file_id].clone())
-                                    .or_default();
-                                result.insert(function_name, expr_region.loc.clone(), count as _);
+                                report.insert_region(paths, function_name, expr_region, count);
                             }
                         }
                         _ => {
@@ -300,11 +292,7 @@ impl<'a> CoverageMapping<'a> {
                             for expr_region in func.regions.iter().filter(|x| {
                                 x.count.is_expression() && x.count.id == *expr_index as u64
                             }) {
-                                let result = report
-                                    .files
-                                    .entry(paths[expr_region.file_id].clone())
-                                    .or_default();
-                                result.insert(function_name, expr_region.loc.clone(), count as _);
+                                report.insert_region(paths, function_name, expr_region, count);
                             }
                             pending_exprs[index] = None;
                             cleared_expressions += 1;
@@ -336,6 +324,25 @@ impl<'a> CoverageMapping<'a> {
                 _ => false,
             })
             .map(|(_, result)| result)
+    }
+}
+
+impl CoverageReport {
+    fn insert_region(
+        &mut self,
+        paths: &[PathBuf],
+        function_name: &str,
+        region: &CounterMappingRegion,
+        count: i64,
+    ) {
+        // The code region already counts each evaluation of the condition.
+        if matches!(region.kind, RegionKind::Branch | RegionKind::MCDCBranch) {
+            return;
+        }
+        self.files
+            .entry(paths[region.file_id].clone())
+            .or_default()
+            .insert(function_name, region.loc.clone(), count as usize);
     }
 }
 
@@ -836,6 +843,35 @@ mod tests {
                     dir.join("src/main.rs"),
                 ]
             );
+        }
+    }
+
+    /// Clang maps both the condition and its branch outcomes to the same source span.
+    #[test]
+    fn branch_outcomes_do_not_add_to_condition_hits() {
+        let paths = [PathBuf::from("b.c")];
+        for branch in [
+            &[32, 5, 2][..],      // branch with true and false counters
+            &[48, 5, 2, 1, 0, 0], // MC/DC branch with additional condition IDs
+        ] {
+            let bytes = [
+                &[3, 1, 2, 7, 0, 15][..], // three regions, condition at 2:7..2:15
+                branch,
+                &[0, 7, 0, 15],    // same span as the condition
+                &[5, 1, 5, 0, 13], // true arm at 3:5..3:13
+            ]
+            .concat();
+            let (_, regions) =
+                parse_mapping_regions(&bytes, &[0], &mut vec![]).expect("valid mapping regions");
+            let mut report = CoverageReport::default();
+            for (region, count) in regions.iter().zip([10, 3, 3]) {
+                report.insert_region(&paths, "main", region, count);
+            }
+            let result = &report.files[&paths[0]];
+            assert_eq!(result.hits[&regions[0].loc], 10);
+            assert_eq!(result.hits_by_function["main"][&regions[0].loc], 10);
+            assert_eq!(result.hits_for_line(2), Some(10));
+            assert_eq!(result.hits[&regions[2].loc], 3);
         }
     }
 
