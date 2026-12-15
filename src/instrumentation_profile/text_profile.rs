@@ -260,13 +260,15 @@ impl InstrProfReader for TextInstrProf {
         let mut has_csir = false;
         let mut entry_first = false;
         for name in &names {
-            if check_tag(name, IR_TAG) | check_tag(name, NOT_ENTRY_TAG) {
+            if check_tag(name, IR_TAG) {
                 is_ir_level = true;
             } else if check_tag(name, CSIR_TAG) {
                 has_csir = true;
                 is_ir_level = true;
             } else if check_tag(name, ENTRY_TAG) {
                 entry_first = true;
+            } else if check_tag(name, NOT_ENTRY_TAG) {
+                entry_first = false;
             } else if !check_tag(name, FE_TAG) {
                 return Err(Err::Failure(VerboseError::from_error_kind(
                     bytes,
@@ -344,6 +346,22 @@ mod tests {
         let (_, header) = TextInstrProf::parse_header(&header[..]).unwrap();
         assert!(header.is_ir_level);
         assert!(header.entry_first);
+    }
+
+    /// The last entry-order directive wins without changing the instrumentation level.
+    #[test]
+    fn entry_order_preserves_instrumentation_level() {
+        for (directives, ir, entry_first) in [
+            (":not_entry_first", false, false),
+            (":fe\n:not_entry_first", false, false),
+            (":ir\n:entry_first\n:not_entry_first", true, false),
+            (":ir\n:not_entry_first\n:entry_first", true, true),
+        ] {
+            let input = format!("{directives}\nfoo\n1\n1\n5\n");
+            let profile = crate::parse_bytes(input.as_bytes()).expect("valid text profile");
+            assert_eq!(profile.is_ir_level_profile(), ir, "{directives:?}");
+            assert_eq!(profile.is_entry_first(), entry_first, "{directives:?}");
+        }
     }
 
     #[test]
