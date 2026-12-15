@@ -336,16 +336,10 @@ where
                 let (bytes, data) = ProfileData::<T>::parse(input, &header)?;
                 debug!("Parsed data section {:?}", data);
                 data_section.push((data, data_start - input.len()));
-                // ProfileData contains uint64 fields, so its alignment is 8 bytes even when its
-                // pointer fields are 32-bit. V11's 64-bit layout ends at 72 bytes, but its 32-bit
-                // layout ends at 52 bytes and therefore retains 4 bytes of tail padding. Missing
-                // that padding desynchronises every record after the first in wasm profiles.
-                if version_num > 8 {
-                    let padding = get_num_padding_bytes((input.len() - bytes.len()) as u64);
-                    (input, _) = take(padding)(bytes)?;
-                } else {
-                    input = bytes;
-                }
+                // LLVM aligns each ProfileData record to eight bytes even with 32-bit
+                // pointers. Its tail padding also counts towards the next record's offset.
+                let padding = get_num_padding_bytes((input.len() - bytes.len()) as u64);
+                (input, _) = take(padding)(bytes)?;
             }
             let (bytes, _) = take(header.padding_bytes_before_counters as usize)(input)?;
             let width = header.counter_size();
@@ -802,6 +796,44 @@ mod tests {
         assert_eq!(record.hash, Some(0x1234));
         assert_eq!(record.counts(), &[42]);
         assert_eq!(profile.find_record_by_hash(name_ref), Some(record));
+    }
+
+    /// On 32-bit targets these records have 36 bytes of fields and four bytes
+    /// of padding before the next record or the counter section.
+    #[test]
+    fn raw32_records_include_tail_padding() {
+        // CounterPtr became record-relative in v8.
+        for (version, second_ptr) in [(5u64, 0x1008u32), (7, 0x1008), (8, 0x1008 - 40)] {
+            let mut bytes = Vec::new();
+            bytes.extend(u32::MAGIC.to_le_bytes());
+            bytes.extend(version.to_le_bytes());
+            if version >= 7 {
+                bytes.extend(0u64.to_le_bytes()); // BinaryIdsSize
+            }
+            for word in [2u64, 0, 2, 0, 5, 0x1000, 0x2000, 1] {
+                bytes.extend(word.to_le_bytes());
+            }
+            for (name, hash, ptr) in [("a", 0x100u64, 0x1000), ("b", 0x101, second_ptr)] {
+                bytes.extend(compute_hash(name).to_le_bytes());
+                bytes.extend(hash.to_le_bytes());
+                bytes.extend(ptr.to_le_bytes());
+                bytes.extend([0; 8]); // FunctionPointer and Values
+                bytes.extend(1u32.to_le_bytes());
+                bytes.extend([0; 4]); // NumValueSites
+                bytes.extend([0; 4]); // Tail padding
+            }
+            bytes.extend(5u64.to_le_bytes());
+            bytes.extend(7u64.to_le_bytes());
+            bytes.extend(b"\x03\x00a\x01b\0\0\0");
+
+            let profile = crate::parse_bytes(&bytes).expect("valid 32-bit raw profile");
+            let records = profile.records();
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0].name(), Some("a"));
+            assert_eq!(records[0].counts(), &[5]);
+            assert_eq!(records[1].name(), Some("b"));
+            assert_eq!(records[1].counts(), &[7]);
+        }
     }
 
     // Two 64-byte v10 records, followed by five counters and the names "a" and "b".
