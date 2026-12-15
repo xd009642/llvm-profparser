@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Stop text profile comments at the first line ending or end of file.
 - Preserve all function versions sharing a name in indexed profiles.
 - Preserve coverage and name-hash lookups for profiles built with `push_record`.
+- Accept a final text profile header tag without a trailing newline.
 
 ## [0.16.0]
 ### Fixed

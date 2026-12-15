@@ -1,7 +1,7 @@
 use crate::instrumentation_profile::types::*;
 use crate::instrumentation_profile::{InstrProfReader, ParseResult};
 use nom::branch::alt;
-use nom::bytes::complete::{tag, tag_no_case, take_until, take_while1};
+use nom::bytes::complete::{tag, take_until, take_while1};
 use nom::character::{
     complete::{line_ending, not_line_ending, one_of},
     is_digit, is_hex_digit,
@@ -76,19 +76,12 @@ fn skip_to_content(s: &[u8]) -> ParseResult<'_, ()> {
     many0(alt((strip_whitespace, strip_comments)))(s).map(|(b, _)| (b, ()))
 }
 
-fn match_header_tags(s: &[u8]) -> ParseResult<'_, &[u8]> {
-    alt((
-        tag_no_case(IR_TAG),
-        tag_no_case(FE_TAG),
-        tag_no_case(CSIR_TAG),
-        tag_no_case(ENTRY_TAG),
-        take_until("\r"),
-        take_until("\n"),
-    ))(s)
-}
-
 fn parse_header_tags(s: &[u8]) -> ParseResult<'_, Vec<&[u8]>> {
-    many0(delimited(tag(b":"), match_header_tags, line_ending))(s)
+    many0(delimited(
+        tag(b":"),
+        not_line_ending,
+        alt((line_ending, eof)),
+    ))(s)
 }
 
 fn read_line(s: &[u8]) -> ParseResult<'_, &[u8]> {
@@ -343,6 +336,25 @@ mod tests {
         assert!(header.entry_first);
     }
 
+    /// A final header tag sets the same flags with or without a line ending.
+    #[test]
+    fn final_header_tag_without_newline() {
+        for (header, ir, entry_first) in [
+            (":ir", true, false),
+            ("# Instrument function entry\n:entry_first", false, true),
+            (":ir\n:entry_first\n:not_entry_first", true, false),
+        ] {
+            for ending in ["", "\n", "\r\n"] {
+                let text = format!("{header}{ending}");
+                let profile =
+                    crate::parse_bytes(text.as_bytes()).expect("valid header-only profile");
+                assert!(profile.records().is_empty());
+                assert_eq!(profile.is_ir_level_profile(), ir, "{text:?}");
+                assert_eq!(profile.is_entry_first(), entry_first, "{text:?}");
+            }
+        }
+    }
+
     /// The last entry-order directive wins without changing the instrumentation level.
     #[test]
     fn entry_order_preserves_instrumentation_level() {
@@ -361,6 +373,7 @@ mod tests {
 
     #[test]
     fn invalid_header() {
+        assert!(crate::parse_bytes(b":entry_firs").is_err());
         let bad_header = b"# CSIR flag\n:\n";
         let header = TextInstrProf::parse_header(&bad_header[..]);
         assert!(header.is_err(), "Valid header: {:?}", header);
