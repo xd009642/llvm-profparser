@@ -68,7 +68,8 @@ where
     }
 }
 
-/// Parses a path list, resolving uncompressed filenames for version 5 and later.
+/// Parses a path list, resolving relative filenames against the compilation directory
+/// for version 5 and later.
 pub fn parse_path_list<'a, E>(input: &'a [u8], version: u64) -> IResult<&'a [u8], Vec<PathBuf>, E>
 where
     E: ParseError<&'a [u8]> + ContextError<&'a [u8]>,
@@ -79,7 +80,7 @@ where
 pub(crate) fn parse_path_list_impl<'a, E>(
     input: &'a [u8],
     version: u64,
-    resolve_uncompressed: bool,
+    resolve: bool,
 ) -> IResult<&'a [u8], Vec<PathBuf>, E>
 where
     E: ParseError<&'a [u8]> + ContextError<&'a [u8]>,
@@ -87,7 +88,7 @@ where
     let (input, list_length) = parse_leb128::<E>(input)?;
 
     if version < 3 {
-        parse_uncompressed_file_list(input, list_length, resolve_uncompressed)
+        parse_uncompressed_file_list(input, list_length, resolve)
     } else {
         let (input, uncompressed_size) = parse_leb128::<E>(input)?;
         let (input, compressed_size) = parse_leb128::<E>(input)?;
@@ -96,14 +97,12 @@ where
         let uncompressed_size = uncompressed_size as usize;
 
         if compressed_size == 0 {
-            parse_uncompressed_file_list(input, list_length, resolve_uncompressed)
+            parse_uncompressed_file_list(input, list_length, resolve)
         } else {
             let mut decoder = ZlibDecoder::new(&input[..compressed_size]);
             let mut output = Vec::with_capacity(uncompressed_size);
             decoder.read_to_end(&mut output).unwrap();
-            // Use context error to
-            let values = parse_uncompressed_string_list::<()>(&output)
-                .map(|(_, v)| v.iter().map(PathBuf::from).collect())
+            let (_, values) = parse_uncompressed_file_list::<()>(&output, list_length, resolve)
                 .map_err(|_| nom::Err::Failure(E::from_error_kind(input, ErrorKind::Fail)))?;
             Ok((&input[compressed_size..], values))
         }
@@ -157,18 +156,43 @@ where
     }
 }
 
-fn parse_uncompressed_string_list<'a, E>(mut input: &'a [u8]) -> IResult<&'a [u8], Vec<String>, E>
-where
-    E: ParseError<&'a [u8]> + ContextError<&'a [u8]>,
-{
-    let mut res = vec![];
-    while !input.is_empty() {
-        let (bytes, len) = parse_leb128::<E>(input)?;
-        let len = len as usize;
-        let string = String::from_utf8_lossy(&bytes[..len]).to_string();
-        res.push(string);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{write::ZlibEncoder, Compression};
+    use std::io::Write;
 
-        input = &bytes[len..];
+    /// Both encodings use the first entry as the compilation directory starting in version 5.
+    #[test]
+    fn path_resolution_is_independent_of_compression() {
+        for dir in ["/work", "build"] {
+            let body = format!("\x05{dir}\x08src/a.rs");
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+            encoder
+                .write_all(body.as_bytes())
+                .expect("encode filenames");
+            let compressed = encoder.finish().expect("finish filename list");
+
+            for (size, payload) in [
+                (0, body.as_bytes()),
+                (compressed.len(), compressed.as_slice()),
+            ] {
+                let mut bytes = vec![2, body.len() as u8, size as u8];
+                bytes.extend_from_slice(payload);
+                bytes.push(0xff); // next section
+                let raw = [PathBuf::from(dir), PathBuf::from("src/a.rs")];
+                let resolved = [PathBuf::from(dir), Path::new(dir).join("src/a.rs")];
+                for (version, expected) in [(4, &raw), (5, &resolved), (6, &resolved)] {
+                    let (rest, paths) =
+                        parse_path_list::<()>(&bytes, version).expect("valid path list");
+                    assert_eq!(rest, &[0xff]);
+                    assert_eq!(paths, *expected);
+                }
+
+                // Object readers defer resolution to CoverageMappingInfo::get_files_from_id.
+                let (_, paths) = parse_path_list_impl::<()>(&bytes, 6, false).expect("raw paths");
+                assert_eq!(paths, raw);
+            }
+        }
     }
-    Ok((input, res))
 }
