@@ -65,10 +65,8 @@ impl Symtab {
         self.len() == 0
     }
 
-    /// Some formats such as the Raw profiles have configurable endianness. I think these may
-    /// require a matching endian hash. However, this doesn't seem to be represented in any of the
-    /// llvm test files so is largely a mystery. Computes a little endian hash unless specified
-    /// otherwise.
+    /// Interpret the first eight MD5 bytes in the specified byte order.
+    /// LLVM name references use the little-endian default on all targets.
     pub fn add_func_name(&mut self, name: Arc<str>, endianness: Option<Endianness>) {
         let hash = match endianness {
             Some(Endianness::Big) => compute_be_hash(name.as_bytes()),

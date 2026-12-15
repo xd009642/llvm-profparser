@@ -394,8 +394,10 @@ where
                     symtab.add_func_name_with_hash(name, data.name_ref);
                 }
             } else {
+                // NameRef was decoded in the file's byte order. LLVM always
+                // interprets the first eight MD5 bytes as a little-endian u64.
                 for name in names_section {
-                    symtab.add_func_name(name, Some(header.endianness));
+                    symtab.add_func_name(name, Some(Endianness::Little));
                 }
             }
             let padding = get_num_padding_bytes(header.names_len);
@@ -607,6 +609,32 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Extra names require a hash lookup. The NameRef value is the same on both
+    /// targets even though the raw profile stores it in the target's byte order.
+    #[test]
+    fn big_endian_raw_profile_resolves_names_with_unused_symbols() {
+        // LLVM v7, one 48-byte record. Clang emits this NameRef for foo on s390x.
+        let name_ref: u64 = 0x5cf8_c24c_db18_bdac;
+        let mut bytes = Vec::new();
+        for value in [u64::MAGIC, 7, 0, 1, 0, 1, 0, 12, 48, 0, 1] {
+            bytes.extend_from_slice(&value.to_be_bytes());
+        }
+        for value in [name_ref, 0x1234, 48, 0, 0] {
+            bytes.extend_from_slice(&value.to_be_bytes());
+        }
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&42u64.to_be_bytes());
+        bytes.extend_from_slice(b"\x0a\x00unused\x01foo\0\0\0\0");
+
+        let profile = crate::parse_bytes(&bytes).expect("valid big-endian raw profile");
+        let record = &profile.records()[0];
+        assert_eq!(record.name(), Some("foo"));
+        assert_eq!(record.hash, Some(0x1234));
+        assert_eq!(record.counts(), &[42]);
+        assert_eq!(profile.find_record_by_hash(name_ref), Some(record));
+    }
 
     // Two 64-byte v10 records, followed by five counters and the names "a" and "b".
     // Offsets are in bytes from the counter section, but CounterPtr is record-relative.

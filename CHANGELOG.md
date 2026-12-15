@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fix Rust symbol backreferences when stripping crate hashes.
 - Preserve the latest function version in name and name-hash lookups after merging profiles.
 - Resolve coverage paths against the recorded compilation directory.
+- Preserve function names in big-endian raw profiles with unused symbols.
 
 ## [0.16.0]
 ### Fixed
