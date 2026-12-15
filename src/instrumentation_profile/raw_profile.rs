@@ -372,7 +372,9 @@ where
             }
 
             let end_length = input.len() - header.names_len as usize;
-            let mut names_section = Vec::with_capacity(data_section.len());
+            // The linker can reorder records independently of the names, even
+            // when both sections have the same number of entries. NameRef uses
+            // the first eight MD5 bytes as a little-endian u64 on every target.
             while input.len() > end_length {
                 let (new_bytes, names) = parse_string_ref(input)?;
                 debug!(
@@ -383,21 +385,9 @@ where
                 input = new_bytes;
                 for name in names.split(INSTR_PROF_NAME_SEP) {
                     debug!("Symbol name parsed: '{}'", name);
-                    names_section.push(Arc::from(name));
-                }
-            }
-            let mut symtab = Symtab::with_capacity(data_section.len());
-            if names_section.len() == data_section.len() {
-                // Raw profile records carry the name hash as `name_ref`, and LLVM emits the names
-                // section in record order. Reusing that key avoids hashing every function name.
-                for ((data, _), name) in data_section.iter().zip(names_section) {
-                    symtab.add_func_name_with_hash(name, data.name_ref);
-                }
-            } else {
-                // NameRef was decoded in the file's byte order. LLVM always
-                // interprets the first eight MD5 bytes as a little-endian u64.
-                for name in names_section {
-                    symtab.add_func_name(name, Some(Endianness::Little));
+                    result
+                        .symtab
+                        .add_func_name(Arc::from(name), Some(Endianness::Little));
                 }
             }
             let padding = get_num_padding_bytes(header.names_len);
@@ -407,13 +397,8 @@ where
                 let (bytes, _) =
                     Self::read_value_profiling_data(&header, data, input, &mut record)?;
                 input = bytes;
-                let name = symtab.names.get(&data.name_ref).cloned();
+                let name = result.symtab.names.get(&data.name_ref).cloned();
                 let (hash, name_hash) = if name.is_some() {
-                    // Previously this function calculated the function hash itself to be
-                    // ultra-defensive against the profraw format changing hash calculation method
-                    // so we try not to rely on reimplementing it. However, md5::compute was more
-                    // expensive than initially assumed and using the precomputed one reduces
-                    // runtime by 25% on benchmarks
                     (Some(data.func_hash), Some(data.name_ref))
                 } else {
                     (None, None)
@@ -427,7 +412,6 @@ where
                     record,
                 });
             }
-            result.symtab = symtab;
             Ok((input, result))
         } else {
             // Okay return an error here
@@ -610,8 +594,43 @@ where
 mod tests {
     use super::*;
 
-    /// Extra names require a hash lookup. The NameRef value is the same on both
-    /// targets even though the raw profile stores it in the target's byte order.
+    /// A linker can reorder data records independently of the names section.
+    /// Two structural versions can also share a NameRef while another name is unused.
+    #[test]
+    fn raw_record_names_follow_name_refs() {
+        for (second_name, names) in [("bar", b"bar\x01foo"), ("foo", b"foo\x01bar")] {
+            // LLVM v7, two 48-byte records and one counter per record.
+            let mut bytes = Vec::new();
+            for value in [u64::MAGIC, 7, 0, 2, 0, 2, 0, 9, 0x1000, 0, 1] {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            for (name, hash, ptr) in [("foo", 1, 0x1000), (second_name, 2, 0x1008)] {
+                for value in [compute_hash(name), hash, ptr, 0, 0] {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                bytes.extend_from_slice(&1u32.to_le_bytes());
+                bytes.extend_from_slice(&[0; 4]);
+            }
+            bytes.extend_from_slice(&10u64.to_le_bytes());
+            bytes.extend_from_slice(&20u64.to_le_bytes());
+            bytes.extend_from_slice(&[7, 0]);
+            bytes.extend_from_slice(names);
+            bytes.extend_from_slice(&[0; 7]);
+
+            let profile = crate::parse_bytes(&bytes).expect("valid v7 raw profile");
+            let records = profile.records();
+            assert_eq!(records[0].name(), Some("foo"));
+            assert_eq!(records[0].hash, Some(1));
+            assert_eq!(records[0].counts(), &[10]);
+            assert_eq!(records[1].name(), Some(second_name));
+            assert_eq!(records[1].hash, Some(2));
+            assert_eq!(records[1].counts(), &[20]);
+            assert_eq!(profile.symtab.get(compute_hash("bar")), Some("bar"));
+        }
+    }
+
+    /// NameRef has the same value on both targets even though the raw profile
+    /// stores it in the target's byte order.
     #[test]
     fn big_endian_raw_profile_resolves_names_with_unused_symbols() {
         // LLVM v7, one 48-byte record. Clang emits this NameRef for foo on s390x.
