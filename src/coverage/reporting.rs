@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 use thiserror::Error;
 
+mod v0;
+
 #[derive(Clone, Debug, Default)]
 pub struct CoverageReport {
     pub files: BTreeMap<PathBuf, CoverageResult>,
@@ -16,7 +18,8 @@ pub struct CoverageResult {
     pub hits_by_function: BTreeMap<String, BTreeMap<SourceLocation, usize>>,
 }
 
-/// Strips crate-disambiguator hashes out of a v0-mangled name.
+/// Strips crate-disambiguator hashes from a v0-mangled name and updates
+/// backreferences to point to the same paths, types and constants.
 /// Turns
 /// `_RNvMs6_NtCs7JbMdGCVdSh_4core3numm8abs_diff`
 /// into
@@ -26,20 +29,7 @@ pub struct CoverageResult {
 /// coverage tests Cargo reuses some previously built object files from prior
 /// compilations.
 pub fn strip_crate_hashes(name: &str) -> String {
-    let mut result = String::with_capacity(name.len());
-    let mut chars = name.chars().peekable();
-    while let Some(c) = chars.next() {
-        result.push(c);
-        if c == 'C' && chars.peek() == Some(&'s') {
-            chars.next(); // consume the 's'
-            for c2 in chars.by_ref() {
-                if c2 == '_' {
-                    break;
-                }
-            }
-        }
-    }
-    result
+    v0::strip_hashes(name).unwrap_or_else(|| name.to_owned())
 }
 
 impl CoverageReport {
@@ -210,6 +200,41 @@ mod tests {
         let name2 = "_RNvMs6_NtCs7JbMdGCVdSh_4core3numm8abs_diff";
 
         assert_eq!(strip_crate_hashes(name1), strip_crate_hashes(name2));
+    }
+
+    /// Two builds of demo::foo::<demo::num::Bar, demo::num::Baz> with different
+    /// -Cmetadata values. Only the reference to demo::num moves.
+    #[test]
+    fn backrefs_follow_their_targets_after_stripping() {
+        let a = "_RINvCsgCNy0ZEKvPt_4demo3fooNtNtB2_3num3BarNtBr_3BazEB2_";
+        let b = "_RINvCsIE1Peg3Knt_4demo3fooNtNtB2_3num3BarNtBq_3BazEB2_";
+        let expected = "_RINvC4demo3fooNtNtB2_3num3BarNtBe_3BazEB2_";
+        assert_eq!(strip_crate_hashes(a), expected);
+        assert_eq!(strip_crate_hashes(b), expected);
+
+        // A reference to demo::Baz instead of demo::num::Baz must stay distinct.
+        let other = "_RINvCsgCNy0ZEKvPt_4demo3fooNtNtB2_3num3BarNtB2_3BazEB2_";
+        assert_ne!(strip_crate_hashes(other), expected);
+    }
+
+    /// Only the final Bu_ refers to demo::num. Br_ and Cs are part of the function name.
+    #[test]
+    fn backref_markers_in_identifiers_are_literal() {
+        let name = "_RINvCsgCNy0ZEKvPt_4demo6Br_CsvNtNtB2_3num3BarNtBu_3BazEB2_";
+        assert_eq!(
+            strip_crate_hashes(name),
+            "_RINvC4demo6Br_CsvNtNtB2_3num3BarNtBh_3BazEB2_"
+        );
+    }
+
+    /// Shortening B18_ to BV_ moves the target of the later reference by one more byte.
+    #[test]
+    fn shorter_backref_shifts_later_targets() {
+        let name = "_RINvCs5ioTLfKCQhA_46example_crate_with_a_long_name_to_move_offsets3fooNtNtB2_3num3BarNtB18_3BazNtNtB2_6second4LeftNtB1x_5RightEB2_";
+        assert_eq!(
+            strip_crate_hashes(name),
+            "_RINvC46example_crate_with_a_long_name_to_move_offsets3fooNtNtB2_3num3BarNtBV_3BazNtNtB2_6second4LeftNtB1j_5RightEB2_"
+        );
     }
 
     #[test]
