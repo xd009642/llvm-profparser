@@ -1,5 +1,5 @@
 use crate::coverage::*;
-use std::collections::BTreeMap;
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::str::FromStr;
 use thiserror::Error;
 
@@ -33,20 +33,26 @@ pub fn strip_crate_hashes(name: &str) -> String {
 }
 
 impl CoverageReport {
+    /// Remap each original path once, combining coverage at shared destinations.
     pub fn apply_remapping(&mut self, remapping: &PathRemapping) {
-        let inputs = self.files.keys().cloned().collect::<Vec<_>>();
-        for path in &inputs {
-            if path.starts_with(&remapping.source) {
-                let end = path.strip_prefix(&remapping.source).unwrap();
-                let new_path = remapping.dest.join(end);
-                if let Some(values) = self.files.remove(path) {
-                    self.files.insert(new_path, values);
-                } else {
-                    unreachable!();
+        for (path, result) in std::mem::take(&mut self.files) {
+            let dest = match path.strip_prefix(&remapping.source) {
+                Ok(suffix) => remapping.dest.join(suffix),
+                Err(_) => path,
+            };
+            match self.files.entry(dest) {
+                Entry::Vacant(entry) => {
+                    entry.insert(result);
                 }
+                Entry::Occupied(mut entry) => entry.get_mut().merge(result),
             }
         }
     }
+}
+
+fn add_hits(hits: &mut BTreeMap<SourceLocation, usize>, loc: SourceLocation, count: usize) {
+    let total = hits.entry(loc).or_default();
+    *total = total.saturating_add(count);
 }
 
 impl CoverageResult {
@@ -55,16 +61,24 @@ impl CoverageResult {
     }
 
     pub fn insert(&mut self, function_linkage_name: &str, loc: SourceLocation, count: usize) {
-        self.hits
-            .entry(loc.clone())
-            .and_modify(|x| *x = x.saturating_add(count))
-            .or_insert(count);
-        self.hits_by_function
+        add_hits(&mut self.hits, loc.clone(), count);
+        let function_hits = self
+            .hits_by_function
             .entry(strip_crate_hashes(function_linkage_name))
-            .or_default()
-            .entry(loc)
-            .and_modify(|x| *x = x.saturating_add(count))
-            .or_insert(count);
+            .or_default();
+        add_hits(function_hits, loc, count);
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (loc, count) in other.hits {
+            add_hits(&mut self.hits, loc, count);
+        }
+        for (name, hits) in other.hits_by_function {
+            let function_hits = self.hits_by_function.entry(name).or_default();
+            for (loc, count) in hits {
+                add_hits(function_hits, loc, count);
+            }
+        }
     }
 
     /// Take the largest count among regions starting on this line and the
@@ -248,6 +262,58 @@ mod tests {
         ] {
             assert_eq!(input.parse::<PathRemapping>(), Err(error), "{input:?}");
         }
+    }
+
+    /// A collision combines both files' coverage regardless of which path sorts first.
+    #[test]
+    fn remapping_merges_file_and_function_hits() {
+        let first = region((1, 1), (1, 10));
+        let second = region((2, 1), (2, 10));
+        for mapping in ["/a,/b", "/b,/a"] {
+            let remapping: PathRemapping = mapping.parse().expect("valid path pair");
+            let mut report = CoverageReport::default();
+            let source = report
+                .files
+                .entry(remapping.source.join("lib.rs"))
+                .or_default();
+            source.insert("f", first.clone(), 5);
+            let dest = remapping.dest.join("lib.rs");
+            let existing = report.files.entry(dest.clone()).or_default();
+            existing.insert("g", second.clone(), 7);
+            existing.insert("f", first.clone(), 3);
+
+            report.apply_remapping(&remapping);
+
+            assert_eq!(report.files.len(), 1);
+            let result = &report.files[&dest];
+            assert_eq!(result.hits[&first], 8);
+            assert_eq!(result.hits[&second], 7);
+            assert_eq!(result.hits_by_function["f"][&first], 8);
+            assert_eq!(result.hits_by_function["g"][&second], 7);
+        }
+    }
+
+    /// A destination inside the source directory applies once to each original path.
+    #[test]
+    fn nested_remapping_moves_each_file_once() {
+        let mut report = CoverageReport::default();
+        let loc = region((1, 1), (1, 10));
+        for (path, count) in [("~/a.rs", 5), ("~/proj/a.rs", 7)] {
+            report
+                .files
+                .entry(path.into())
+                .or_default()
+                .insert("f", loc.clone(), count);
+        }
+
+        report.apply_remapping(&"~,~/proj".parse().expect("valid path pair"));
+
+        assert_eq!(report.files.len(), 2);
+        assert_eq!(report.files[&PathBuf::from("~/proj/a.rs")].hits[&loc], 5);
+        assert_eq!(
+            report.files[&PathBuf::from("~/proj/proj/a.rs")].hits[&loc],
+            7
+        );
     }
 
     #[test]

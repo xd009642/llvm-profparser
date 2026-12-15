@@ -1,7 +1,7 @@
 use crate::instrumentation_profile::types::*;
 use crate::instrumentation_profile::{InstrProfReader, ParseResult};
 use nom::branch::alt;
-use nom::bytes::complete::{tag, take_until, take_while1};
+use nom::bytes::complete::{tag, take_while1};
 use nom::character::{
     complete::{line_ending, not_line_ending, one_of},
     is_digit, is_hex_digit,
@@ -78,7 +78,7 @@ fn skip_to_content(s: &[u8]) -> ParseResult<'_, ()> {
 
 fn parse_header_tags(s: &[u8]) -> ParseResult<'_, Vec<&[u8]>> {
     many0(delimited(
-        tag(b":"),
+        preceded(skip_to_content, tag(b":")),
         not_line_ending,
         alt((line_ending, eof)),
     ))(s)
@@ -97,8 +97,14 @@ fn read_digit(s: &[u8]) -> ParseResult<'_, u64> {
 }
 
 fn indirect_value_site(s: &[u8]) -> ParseResult<'_, (&[u8], u64)> {
-    tuple((take_until(":"), tag(":"), take_while1(is_digit)))(s)
-        .map(|(b, v)| (b, (v.0, str_to_digit(v.2))))
+    // Internal-linkage targets can include a filename prefix such as "bar.cc:bar".
+    let (_, line) = not_line_ending(s)?;
+    let separator = line
+        .iter()
+        .rposition(|&b| b == b':')
+        .ok_or_else(|| Err::Error(VerboseError::from_error_kind(s, ErrorKind::Tag)))?;
+    let (rest, count) = take_while1(is_digit)(&s[separator + 1..])?;
+    Ok((rest, (&line[..separator], str_to_digit(count))))
 }
 
 fn memop_value_site(s: &[u8]) -> ParseResult<'_, (u64, u64)> {
@@ -224,15 +230,12 @@ impl InstrProfReader for TextInstrProf {
                 data,
             };
             let name = std::str::from_utf8(name).map(Arc::<str>::from).ok();
-            result.push_record_without_symtab(NamedInstrProfRecord {
-                name: name.clone(),
-                name_hash: name.as_ref().map(|name| compute_hash(name.as_bytes())),
+            result.push_record(NamedInstrProfRecord {
+                name_hash: name.as_deref().map(compute_hash),
+                name,
                 hash: Some(hash),
                 record,
             });
-            if let Some(name) = name {
-                result.symtab.names.insert(hash, name);
-            }
             input = match skip_to_content(bytes) {
                 Ok((bytes, _)) => bytes,
                 Err(_) => &bytes[(bytes.len())..],
@@ -336,6 +339,24 @@ mod tests {
         assert!(header.entry_first);
     }
 
+    /// llvm-profdata can write a comment before each header tag.
+    #[test]
+    fn comments_between_header_tags() {
+        for separator in [
+            "",
+            "# Always instrument the function entry block\n",
+            "\r\n# Entry\r\n\n",
+        ] {
+            let input = format!(":ir\n{separator}:entry_first\nfoo\n1111\n1\n5\n");
+            let profile = crate::parse_bytes(input.as_bytes()).expect("valid text profile");
+            assert!(profile.is_ir_level_profile());
+            assert!(profile.is_entry_first());
+            assert_eq!(profile.records().len(), 1);
+            assert_eq!(profile.records()[0].name.as_deref(), Some("foo"));
+            assert_eq!(profile.records()[0].counts(), &[5]);
+        }
+    }
+
     /// A final header tag sets the same flags with or without a line ending.
     #[test]
     fn final_header_tag_without_newline() {
@@ -417,15 +438,33 @@ mod tests {
         assert_eq!(profile.records()[0].name(), Some("foo"));
     }
 
+    /// Functions with the same control flow can share a structural hash.
+    #[test]
+    fn text_symbols_are_keyed_by_name_hash() {
+        let text = b":ir\nfoo\n10\n1\n5\n\nfoo2\n10\n1\n7\n\nmain\n16650\n1\n2\n";
+        let profile = crate::parse_bytes(text).expect("valid text profile");
+        assert_eq!(profile.symtab.len(), 3);
+        for (name, hash, count) in [("foo", 10, 5), ("foo2", 10, 7), ("main", 16650, 2)] {
+            let name_hash = compute_hash(name);
+            assert_eq!(profile.symtab.get(name_hash), Some(name));
+            let record = profile
+                .find_record_by_hash(name_hash)
+                .expect("named record");
+            assert_eq!(record.name(), Some(name));
+            assert_eq!(record.hash, Some(hash));
+            assert_eq!(record.counts(), &[count]);
+        }
+    }
+
     #[test]
     fn simple_hex_parse() {
         let simple = "main\n0x0\n1\n100";
-        let (_buf, report) = TextInstrProf::parse_bytes(simple.as_bytes()).unwrap();
+        let (_buf, report) = TextInstrProf::parse_bytes(simple.as_bytes()).expect("valid hex hash");
 
         assert_eq!(report.get_level(), InstrumentationLevel::FrontEnd);
         assert_eq!(report.records().len(), 1);
         assert_eq!(report.symtab.len(), 1);
-        assert_eq!(report.symtab.get(0), Some("main"));
+        assert_eq!(report.symtab.get(compute_hash("main")), Some("main"));
 
         let rec = &report.records()[0];
 
@@ -498,6 +537,31 @@ foo2:20000
             }]
         );
         assert!(value_data.mem_op_sizes.is_empty());
+    }
+
+    /// Only the last colon on each target line separates the name from its count.
+    #[test]
+    fn indirect_call_targets_can_contain_colons() {
+        let profile = crate::parse_bytes(
+            b"main\n16650\n1\n2\n1\n0\n1\n2\nbar.cc:bar:100\r\nother.cc:ns::target:42",
+        )
+        .expect("parse indirect targets with qualified names");
+        let data = profile.records()[0]
+            .record
+            .data
+            .as_ref()
+            .expect("value data");
+        let targets: Vec<_> = data.indirect_callsites[0]
+            .iter()
+            .map(|target| (target.value, target.count))
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                (compute_hash("bar.cc:bar"), 100),
+                (compute_hash("other.cc:ns::target"), 42)
+            ]
+        );
     }
 
     /// Parses LLVM text-format memory operation size value profile records.

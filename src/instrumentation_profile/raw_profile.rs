@@ -2,11 +2,13 @@ use crate::instrumentation_profile::*;
 use crate::util::parse_string_ref;
 use core::hash::Hash;
 use nom::bytes::complete::take;
+use nom::combinator::{eof, verify};
 use nom::error::{ErrorKind, ParseError};
 use nom::lib::std::ops::RangeFrom;
 use nom::number::complete::{u16 as nom_u16, u32 as nom_u32, u64 as nom_u64};
 use nom::number::Endianness;
 use nom::{Err, InputIter, InputLength, Slice};
+use rustc_hash::FxHashMap;
 use std::convert::TryInto;
 use std::fmt::{Debug, Display};
 use std::mem::size_of;
@@ -124,8 +126,8 @@ pub struct ProfileData<T> {
     function_addr: T,
     values_ptr_expr: T,
     num_counters: u32,
-    /// This might just be two values?
-    num_value_sites: [u16; ValueKind::MemOpSize as usize + 1],
+    // Indirect calls, memory operation sizes, and (since v10) vtable targets.
+    num_value_sites: [u16; 3],
     /// Raw profile version 11 (LLVM 23).
     offload_device_wave_size: u16,
     num_bitmap_bytes: u32,
@@ -245,17 +247,59 @@ where
         header: &Header,
         data: &ProfileData<T>,
         bytes: &'a [u8],
-        _record: &mut InstrProfRecord,
-    ) -> ParseResult<'a, ()> {
-        // record clear value data
-        if data.num_value_sites.iter().all(|x| *x == 0) {
-            // Okay so there's no value profiling data. So the next byte is actually a header
-            // wewww
-            Ok((bytes, ()))
-        } else {
-            let (_bytes, _total_size) = nom_u32(header.endianness)(bytes)?;
-            todo!()
+        targets: &FxHashMap<u64, u64>,
+    ) -> ParseResult<'a, Option<Box<ValueProfDataRecord>>> {
+        let mut remaining_sites = data.num_value_sites;
+        if remaining_sites == [0; 3] {
+            return Ok((bytes, None));
         }
+
+        // TotalSize includes the header. Bound all reads to this function's block.
+        let endian = header.endianness;
+        let (bytes, size) = verify(nom_u32(endian), |&size| size >= 8)(bytes)?;
+        let (rest, block) = take((size - 4) as usize)(bytes)?;
+        let kinds = remaining_sites.iter().filter(|&&n| n != 0).count();
+        let (mut input, _) = verify(nom_u32(endian), |&n| n as usize == kinds)(block)?;
+        let mut values = ValueProfDataRecord::default();
+        for _ in 0..kinds {
+            let (bytes, kind) =
+                verify(nom_u32(endian), |&k| (k as usize) < remaining_sites.len())(input)?;
+            // Each kind must appear once with the site count from the data record.
+            let expected = std::mem::take(&mut remaining_sites[kind as usize]);
+            let (bytes, n) =
+                verify(nom_u32(endian), |&n| n > 0 && n == u32::from(expected))(bytes)?;
+            let (bytes, counts) = take(n as usize)(bytes)?;
+            (input, _) = take(get_num_padding_bytes(n.into()))(bytes)?;
+
+            let output = match kind {
+                0 => &mut values.indirect_callsites,
+                1 => &mut values.mem_op_sizes,
+                _ => {
+                    // Vtable targets have no representation in ValueProfDataRecord.
+                    let entries: usize = counts.iter().map(|&n| usize::from(n)).sum();
+                    (input, _) = take(entries * 16)(input)?;
+                    continue;
+                }
+            };
+            for &count in counts {
+                let mut site = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    let (bytes, raw) = nom_u64(endian)(input)?;
+                    let (bytes, count) = nom_u64(endian)(bytes)?;
+                    input = bytes;
+                    // Match text profiles' name hashes and zero for external callees.
+                    let value = if kind == ValueKind::IndirectCallTarget as u32 {
+                        targets.get(&raw).copied().unwrap_or(0)
+                    } else {
+                        raw
+                    };
+                    site.push(InstrProfValueData { value, count });
+                }
+                output.push(site);
+            }
+        }
+        eof(input)?;
+        Ok((rest, Some(Box::new(values))))
     }
 }
 
@@ -292,17 +336,10 @@ where
                 let (bytes, data) = ProfileData::<T>::parse(input, &header)?;
                 debug!("Parsed data section {:?}", data);
                 data_section.push((data, data_start - input.len()));
-                // ProfileData contains uint64 fields, so its alignment is 8 bytes even when its
-                // pointer fields are 32-bit. V11's 64-bit layout ends at 72 bytes, but its 32-bit
-                // layout ends at 52 bytes and therefore retains 4 bytes of tail padding. Missing
-                // that padding desynchronises every record after the first in wasm profiles.
-                if version_num > 8 && (version_num < 11 || size_of::<T>() == size_of::<u32>()) {
-                    let (bytes, v) = take(4usize)(bytes)?;
-                    debug!("Got those padding? bytes {:?}", v);
-                    input = bytes;
-                } else {
-                    input = bytes;
-                }
+                // LLVM aligns each ProfileData record to eight bytes even with 32-bit
+                // pointers. Its tail padding also counts towards the next record's offset.
+                let padding = get_num_padding_bytes((input.len() - bytes.len()) as u64);
+                (input, _) = take(padding)(bytes)?;
             }
             let (bytes, _) = take(header.padding_bytes_before_counters as usize)(input)?;
             let width = header.counter_size();
@@ -392,11 +429,28 @@ where
             }
             let padding = get_num_padding_bytes(header.names_len);
             let (bytes, _) = take(padding)(bytes)?;
-            input = bytes;
+            // Vtable records (hash, pointer, size) and their names precede value data.
+            let vtable_size = (8 + size_of::<T>() + 4).next_multiple_of(8);
+            let (bytes, _) =
+                take((header.num_vtables as usize).saturating_mul(vtable_size))(bytes)?;
+            let (bytes, _) = take(header.vnames_size as usize)(bytes)?;
+            (input, _) = take(get_num_padding_bytes(header.vnames_size))(bytes)?;
+
+            let mut targets = FxHashMap::default();
+            if data_section
+                .iter()
+                .any(|(data, _)| data.num_value_sites[0] != 0)
+            {
+                for (data, _) in &data_section {
+                    let address = data.function_addr.into();
+                    if address != 0 {
+                        targets.insert(address, data.name_ref);
+                    }
+                }
+            }
             for ((data, _), mut record) in data_section.iter().zip(counters.drain(..)) {
-                let (bytes, _) =
-                    Self::read_value_profiling_data(&header, data, input, &mut record)?;
-                input = bytes;
+                (input, record.data) =
+                    Self::read_value_profiling_data(&header, data, input, &targets)?;
                 let name = result.symtab.names.get(&data.name_ref).cloned();
                 let (hash, name_hash) = if name.is_some() {
                     (Some(data.func_hash), Some(data.name_ref))
@@ -554,18 +608,23 @@ where
         let (bytes, function_addr) = parse(bytes)?;
         let (bytes, values_ptr_expr) = parse(bytes)?;
         let (bytes, num_counters) = nom_u32(endianness)(bytes)?;
-        let (bytes, value_0) = nom_u16(endianness)(bytes)?;
-        let (bytes, value_1) = nom_u16(endianness)(bytes)?;
-        // v11 (LLVM 23) adds OffloadDeviceWaveSize after NumValueSites[]. In C that leaves the
-        // following uint32 misaligned, so the compiler inserts 2 bytes of padding; skip both.
+        let sites_start = bytes.len();
+        let (bytes, calls) = nom_u16(endianness)(bytes)?;
+        let (bytes, mem_ops) = nom_u16(endianness)(bytes)?;
+        let (bytes, vtables) = if header.version() >= 10 && header.value_kind_last >= 2 {
+            nom_u16(endianness)(bytes)?
+        } else {
+            (bytes, 0)
+        };
         let (bytes, offload_device_wave_size) = if header.version() >= 11 {
-            let (bytes, w) = nom_u16(endianness)(bytes)?;
-            let (bytes, _pad) = nom_u16(endianness)(bytes)?;
-            (bytes, w)
+            nom_u16(endianness)(bytes)?
         } else {
             (bytes, 0)
         };
         let (bytes, num_bitmap_bytes) = if header.version() > 8 {
+            // Align NumBitmapBytes after the optional uint16 fields.
+            let len = sites_start - bytes.len();
+            let (bytes, _) = take(len.next_multiple_of(4) - len)(bytes)?;
             nom_u32(endianness)(bytes)?
         } else {
             (bytes, 0)
@@ -582,7 +641,7 @@ where
                 function_addr,
                 values_ptr_expr,
                 num_counters,
-                num_value_sites: [value_0, value_1],
+                num_value_sites: [calls, mem_ops, vtables],
                 offload_device_wave_size,
                 num_bitmap_bytes,
             },
@@ -593,6 +652,73 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Raw indirect targets are process addresses. The same callees must be
+    /// identifiable by name hash across runs, in their respective call sites.
+    #[test]
+    fn raw_indirect_calls_resolve_target_names() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/profdata/llvm-22/thinlto_indirect_call_promotion.profraw");
+        let profile = crate::parse(path).expect("parse ThinLTO profile");
+        let caller = profile
+            .find_record_by_name("_Z11global_funcv")
+            .expect("profiled caller");
+        let data = caller.record.data.as_ref().expect("indirect calls");
+        assert_eq!(data.indirect_callsites.len(), 2);
+        for (site, name) in data
+            .indirect_callsites
+            .iter()
+            .zip(["lib.cc;_ZL7callee0v", "_Z7callee1v"])
+        {
+            assert_eq!(site.len(), 1);
+            assert_eq!((site[0].value, site[0].count), (compute_hash(name), 1));
+        }
+    }
+
+    /// A v7 function with an external call and two memory operation sites.
+    /// The first memory site has no observations but still occupies a slot.
+    #[test]
+    fn raw_value_kinds_preserve_counters_and_empty_sites() {
+        let mut bytes = Vec::new();
+        for word in [u64::MAGIC, 7, 0, 1, 0, 2, 0, 10, 48, 0, 1] {
+            bytes.extend(word.to_le_bytes());
+        }
+        for word in [compute_hash("function"), 7, 48, 0, 0] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend(2u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(5u64.to_le_bytes());
+        bytes.extend(3u64.to_le_bytes());
+        bytes.extend(b"\x08\x00function\0\0\0\0\0\0");
+        let block_start = bytes.len();
+        for word in [72u32, 2, 0, 1] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend([1, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.extend(0x1234u64.to_le_bytes());
+        bytes.extend(3u64.to_le_bytes());
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(2u32.to_le_bytes());
+        bytes.extend([0, 1, 0, 0, 0, 0, 0, 0]);
+        bytes.extend(16u64.to_le_bytes());
+        bytes.extend(4u64.to_le_bytes());
+
+        let profile = crate::parse_bytes(&bytes).expect("valid raw value profile");
+        let record = &profile.records()[0];
+        assert_eq!(record.counts(), &[5, 3]);
+        let data = record.record.data.as_ref().expect("value data");
+        let call = &data.indirect_callsites[0][0];
+        assert_eq!((call.value, call.count), (0, 3));
+        assert!(data.mem_op_sizes[0].is_empty());
+        let size = &data.mem_op_sizes[1][0];
+        assert_eq!((size.value, size.count), (16, 4));
+
+        // A short block must not borrow a count from the next record.
+        bytes[block_start..block_start + 4].copy_from_slice(&64u32.to_le_bytes());
+        assert!(crate::parse_bytes(&bytes).is_err());
+    }
 
     /// Once the magic identifies a raw profile, a short read anywhere in this
     /// single-profile fixture must return an error.
@@ -670,6 +796,44 @@ mod tests {
         assert_eq!(record.hash, Some(0x1234));
         assert_eq!(record.counts(), &[42]);
         assert_eq!(profile.find_record_by_hash(name_ref), Some(record));
+    }
+
+    /// On 32-bit targets these records have 36 bytes of fields and four bytes
+    /// of padding before the next record or the counter section.
+    #[test]
+    fn raw32_records_include_tail_padding() {
+        // CounterPtr became record-relative in v8.
+        for (version, second_ptr) in [(5u64, 0x1008u32), (7, 0x1008), (8, 0x1008 - 40)] {
+            let mut bytes = Vec::new();
+            bytes.extend(u32::MAGIC.to_le_bytes());
+            bytes.extend(version.to_le_bytes());
+            if version >= 7 {
+                bytes.extend(0u64.to_le_bytes()); // BinaryIdsSize
+            }
+            for word in [2u64, 0, 2, 0, 5, 0x1000, 0x2000, 1] {
+                bytes.extend(word.to_le_bytes());
+            }
+            for (name, hash, ptr) in [("a", 0x100u64, 0x1000), ("b", 0x101, second_ptr)] {
+                bytes.extend(compute_hash(name).to_le_bytes());
+                bytes.extend(hash.to_le_bytes());
+                bytes.extend(ptr.to_le_bytes());
+                bytes.extend([0; 8]); // FunctionPointer and Values
+                bytes.extend(1u32.to_le_bytes());
+                bytes.extend([0; 4]); // NumValueSites
+                bytes.extend([0; 4]); // Tail padding
+            }
+            bytes.extend(5u64.to_le_bytes());
+            bytes.extend(7u64.to_le_bytes());
+            bytes.extend(b"\x03\x00a\x01b\0\0\0");
+
+            let profile = crate::parse_bytes(&bytes).expect("valid 32-bit raw profile");
+            let records = profile.records();
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0].name(), Some("a"));
+            assert_eq!(records[0].counts(), &[5]);
+            assert_eq!(records[1].name(), Some("b"));
+            assert_eq!(records[1].counts(), &[7]);
+        }
     }
 
     // Two 64-byte v10 records, followed by five counters and the names "a" and "b".

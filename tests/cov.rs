@@ -279,45 +279,40 @@ fn check_stable_vec() {
     }
 }
 
+/// The binary's profile records must match the raw profile it produced.
 #[test]
-#[ignore]
 fn check_mapping_consistency() {
     let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/cov");
     let obj = example.join("simple_project");
     let prof = example.join("simple_project.profraw");
 
-    let instr = parse(prof).unwrap();
+    let instr = parse(prof).expect("valid fixture profile");
 
     let object_files = &[obj];
-    let mapping = CoverageMapping::new(object_files, &instr, false).unwrap();
-    let info = &mapping.mapping_info_iter().next().unwrap().unwrap();
-    for record in instr.records() {
+    let mapping = CoverageMapping::new(object_files, &instr, false).expect("valid fixture mapping");
+    let info = mapping
+        .mapping_info_iter()
+        .next()
+        .expect("fixture object")
+        .expect("read mapping");
+    let data = info.prof_data.as_ref().expect("profile data section");
+    let counts = info.prof_counts.as_ref().expect("profile counters section");
+    assert_eq!(data.len(), instr.records().len());
+    assert_eq!(
+        data.iter().map(|d| d.counters_len as usize).sum::<usize>(),
+        counts.len()
+    );
+    for (entry, record) in data.iter().zip(instr.records()) {
+        assert_eq!(Some(entry.name_md5), record.name_hash);
+        assert_eq!(Some(entry.structural_hash), record.hash);
+        assert_eq!(entry.counters_len as usize, record.counts().len());
         let fun = info
             .cov_fun
             .iter()
             .find(|x| record.hash == Some(x.header.fn_hash))
-            .unwrap();
+            .expect("function mapping");
         assert!(info.cov_map.contains_key(&fun.header.filenames_ref));
         let sym_name = instr.symtab.get(fun.header.name_hash);
         assert_eq!(sym_name, record.name());
-        // record.name record.hash record.counts() + more
-
-        // mapping.mapping_info
-        //      mapping_info.cov_map
-        //      mapping_info.cov_fun
-        //      mapping_info.prof_names
-        //      mapping_info.prof_counts
-        //      mapping_info.prof_data
-    }
-
-    if let Some(counts) = info.prof_counts.as_ref().map(|x| x.len()) {
-        let expected_len = info
-            .prof_data
-            .as_ref()
-            .unwrap()
-            .iter()
-            .map(|x| x.counters_len as usize)
-            .sum::<usize>();
-        assert_eq!(expected_len, counts);
     }
 }

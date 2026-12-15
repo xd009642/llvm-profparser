@@ -23,6 +23,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve all function versions sharing a name in indexed profiles.
 - Preserve coverage and name-hash lookups for profiles built with `push_record`.
 - Accept a final text profile header tag without a trailing newline.
+- Apply `--weighted-input` in `profparser merge` with or without ordinary inputs.
+- Exclude branch outcomes from condition execution counts in coverage reports.
+- Index text profile symbols by name hash to preserve distinct functions.
+- Resolve relative coverage paths consistently in compressed and uncompressed filename lists.
+- Parse indirect call and memory operation value sites in raw profiles.
+- Accept colons in indirect call target names in text profiles.
+- Account for record padding in 32-bit raw profiles through version 8.
+- Preserve the function hash when setting the context-sensitive flag.
+- Decode skipped coverage regions such as `#if 0` blocks as `RegionKind::Skipped`.
+- Decode object profile data records and return errors for truncated sections.
+- Accept comments between header tags in text profiles.
+- Preserve coverage when remapped paths collide or the destination is inside the source.
 
 ## [0.16.0]
 ### Fixed

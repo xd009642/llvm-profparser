@@ -195,7 +195,7 @@ impl InstrumentationProfile {
         self.push_record_without_symtab(record);
     }
 
-    /// Raw and text readers and profile merges manage their own symbol table entries.
+    /// The raw reader and profile merges manage their own symbol table entries.
     pub(super) fn push_record_without_symtab(&mut self, record: NamedInstrProfRecord) {
         if let Some(name) = record.name.as_ref() {
             self.record_key_lookup
@@ -373,8 +373,8 @@ pub struct NamedInstrProfRecord {
 }
 
 impl NamedInstrProfRecord {
-    /// This bit is reserved as the flag for the context sensitive profile record
-    const CS_FLAG_IN_FUNC_HASH: u64 = 60;
+    /// LLVM reserves bit 60 of the function hash for context-sensitive records.
+    const CS_FLAG_MASK: u64 = 1 << 60;
 
     pub fn num_value_sites(&self, valuekind: ValueKind) -> usize {
         use ValueKind::*;
@@ -387,13 +387,11 @@ impl NamedInstrProfRecord {
     }
 
     pub fn has_cs_flag(&self) -> bool {
-        let hash = self.hash.unwrap_or_default();
-        ((hash >> Self::CS_FLAG_IN_FUNC_HASH) & 1) != 0
+        self.hash.unwrap_or_default() & Self::CS_FLAG_MASK != 0
     }
 
     pub fn set_cs_flag(&mut self) {
-        let x = self.hash.get_or_insert(0);
-        *x &= Self::CS_FLAG_IN_FUNC_HASH;
+        *self.hash.get_or_insert(0) |= Self::CS_FLAG_MASK;
     }
 
     pub fn counts(&self) -> &[u64] {
@@ -552,6 +550,24 @@ pub enum MCDCParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Setting the context-sensitive flag changes only bit 60, even on repeated calls.
+    #[test]
+    fn set_cs_flag_preserves_function_hash() {
+        for hash in [Some(0x1234), Some(0), None] {
+            let mut record = NamedInstrProfRecord {
+                hash,
+                ..Default::default()
+            };
+            let expected = Some(hash.unwrap_or_default() | (1u64 << 60));
+            assert!(!record.has_cs_flag());
+            record.set_cs_flag();
+            assert_eq!(record.hash, expected);
+            assert!(record.has_cs_flag());
+            record.set_cs_flag();
+            assert_eq!(record.hash, expected);
+        }
+    }
 
     /// LLVM merges all observations at a site even when runs observe different sets of values.
     #[test]

@@ -4,7 +4,10 @@ use crate::instrumentation_profile::types::*;
 use crate::util::*;
 use anyhow::Result;
 use nom::error::Error as NomError;
-use object::{Endian, Endianness, Object, ObjectSection, ReadCache, ReadRef, Section};
+use object::{
+    AddressSize, Architecture, Endian, Endianness, Object, ObjectSection, ObjectSymbol, ReadCache,
+    ReadRef, Section,
+};
 use rustc_hash::FxHashSet;
 use std::borrow::Cow;
 use std::convert::TryInto;
@@ -14,7 +17,7 @@ use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use tracing::{debug, error, trace, warn};
+use tracing::{debug, error, trace};
 
 /// Stores the instrumentation profile and information from the coverage mapping sections in the
 /// object files in order to construct a coverage report. Inspired, from the LLVM implementation
@@ -84,7 +87,15 @@ fn read_mapping_info(object: &Path) -> Result<CoverageMappingInfo> {
     let prof_data = object_file
         .section_by_name("__llvm_prf_data")
         .or(object_file.section_by_name(".lprfd"))
-        .and_then(|x| parse_profile_data(object_file.endianness(), &x).ok());
+        .map(|section| {
+            parse_profile_data(
+                section.data()?,
+                object_file.endianness(),
+                object_file.architecture(),
+                raw_profile_version(&object_file),
+            )
+        })
+        .transpose()?;
 
     debug!("Parsed prf_data section: {:?}", prof_data);
 
@@ -130,9 +141,7 @@ impl<'a> CoverageMapping<'a> {
         profile: &'a InstrumentationProfile,
         allow_parsing_failures: bool,
     ) -> Result<Self> {
-        // Text profiles have no version and index symbols by structural hash.
-        // Normalization also indexes them by the name hash used in coverage maps.
-        let profile = if profile.version().is_none() || profile.has_duplicate_records() {
+        let profile = if profile.has_duplicate_records() {
             Cow::Owned(profile.clone().normalize()?)
         } else {
             Cow::Borrowed(profile)
@@ -208,11 +217,7 @@ impl<'a> CoverageMapping<'a> {
 
                 for region in func.regions.iter().filter(|x| !x.count.is_expression()) {
                     let count = region_ids.get(&region.count).copied().unwrap_or_default();
-                    let result = report
-                        .files
-                        .entry(paths[region.file_id].clone())
-                        .or_default();
-                    result.insert(function_name, region.loc.clone(), count as usize);
+                    report.insert_region(paths, function_name, region, count);
                 }
 
                 let mut pending_exprs = vec![];
@@ -244,11 +249,7 @@ impl<'a> CoverageMapping<'a> {
                             for expr_region in func.regions.iter().filter(|x| {
                                 x.count.is_expression() && x.count.id == expr_index as u64
                             }) {
-                                let result = report
-                                    .files
-                                    .entry(paths[expr_region.file_id].clone())
-                                    .or_default();
-                                result.insert(function_name, expr_region.loc.clone(), count as _);
+                                report.insert_region(paths, function_name, expr_region, count);
                             }
                         }
                         _ => {
@@ -300,11 +301,7 @@ impl<'a> CoverageMapping<'a> {
                             for expr_region in func.regions.iter().filter(|x| {
                                 x.count.is_expression() && x.count.id == *expr_index as u64
                             }) {
-                                let result = report
-                                    .files
-                                    .entry(paths[expr_region.file_id].clone())
-                                    .or_default();
-                                result.insert(function_name, expr_region.loc.clone(), count as _);
+                                report.insert_region(paths, function_name, expr_region, count);
                             }
                             pending_exprs[index] = None;
                             cleared_expressions += 1;
@@ -336,6 +333,25 @@ impl<'a> CoverageMapping<'a> {
                 _ => false,
             })
             .map(|(_, result)| result)
+    }
+}
+
+impl CoverageReport {
+    fn insert_region(
+        &mut self,
+        paths: &[PathBuf],
+        function_name: &str,
+        region: &CounterMappingRegion,
+        count: i64,
+    ) {
+        // The code region already counts each evaluation of the condition.
+        if matches!(region.kind, RegionKind::Branch | RegionKind::MCDCBranch) {
+            return;
+        }
+        self.files
+            .entry(paths[region.file_id].clone())
+            .or_default()
+            .insert(function_name, region.loc.clone(), count as usize);
     }
 }
 
@@ -549,7 +565,11 @@ fn parse_mapping_regions<'a>(
                 } else {
                     let shifted_counter = raw_header >> Counter::ENCODING_TAG_AND_EXP_REGION_BITS;
                     match shifted_counter.try_into() {
-                        Ok(RegionKind::Code) | Ok(RegionKind::Skipped) => {}
+                        Ok(RegionKind::Code) => {}
+                        Ok(RegionKind::Skipped) => {
+                            kind = RegionKind::Skipped;
+                            counter = Counter::default();
+                        }
                         Ok(RegionKind::Branch) => {
                             kind = RegionKind::Branch;
                             let (data, c1) = parse_leb128(bytes)?;
@@ -635,47 +655,74 @@ fn parse_mapping_regions<'a>(
     Ok((bytes, mapping))
 }
 
-fn parse_profile_data<'data, R: ReadRef<'data>>(
+// Linked binaries can carry the raw layout version even when the supplied profile
+// is indexed or textual. Relocatable objects and stripped binaries may lack it.
+fn raw_profile_version<'data>(file: &impl Object<'data>) -> Option<u64> {
+    let symbol = file.symbol_by_name("__llvm_profile_raw_version")?;
+    let section = file.section_by_index(symbol.section_index()?).ok()?;
+    let bytes = section.data_range(symbol.address(), 8).ok()??;
+    Some(file.endianness().read_u64(bytes.try_into().ok()?) & !VARIANT_MASKS_ALL)
+}
+
+fn parse_profile_data(
+    data: &[u8],
     endian: Endianness,
-    section: &Section<'data, '_, R>,
-) -> Result<Vec<ProfileData>, SectionReadError> {
-    if let Ok(data) = section.data() {
-        let mut bytes = data;
-        let mut res = vec![];
-        while !bytes.is_empty() {
-            // bytes.len() >= 24 {
-            let name_md5 = endian.read_u64(bytes[..8].try_into().unwrap());
-            let structural_hash = endian.read_u64(bytes[8..16].try_into().unwrap());
-
-            let _counter_ptr = endian.read_u64(bytes[16..24].try_into().unwrap());
-            let counters_location = 24 + 16;
-            if bytes.len() <= counters_location {
-                bytes = &bytes[counters_location..];
-                let counters_len = endian.read_u32(bytes[..4].try_into().unwrap());
-                // TODO Might need to get the counter offset and get the list of counters from this?
-                // And potentially check against the maximum number of counters just to make sure that
-                // it's not being exceeded?
-                //
-                // Also counters_len >= 1 so this should be checked to make sure it's not malformed
-
-                bytes = &bytes[8..];
-
-                res.push(ProfileData {
-                    name_md5,
-                    structural_hash,
-                    counters_len,
-                });
-            } else {
-                bytes = &[];
-            }
-        }
-        if !bytes.is_empty() {
-            warn!("{} bytes left in profile data", bytes.len());
-        }
-        Ok(res)
-    } else {
-        Err(SectionReadError::EmptySection(LlvmSection::ProfileData))
+    arch: Architecture,
+    version: Option<u64>,
+) -> Result<Vec<ProfileData>> {
+    if data.is_empty() {
+        return Ok(Vec::new());
     }
+
+    // (record stride, NumCounters offset) for raw versions through v8, v9–10
+    // (BitmapPtr) and v11 (UniformCounterPtr). The first two hashes are always u64.
+    let layouts = match arch.address_size() {
+        Some(AddressSize::U64) => [(48, 40), (64, 48), (72, 56)],
+        Some(AddressSize::U32) => [(40, 28), (48, 32), (56, 36)],
+        _ => anyhow::bail!("unsupported profile data architecture: {arch:?}"),
+    };
+    let candidates = match version {
+        Some(..=8) => &layouts[..1],
+        Some(9 | 10) => &layouts[1..2],
+        Some(11) => &layouts[2..],
+        Some(v) => anyhow::bail!("unsupported raw profile data version {v}"),
+        None => &layouts[..],
+    };
+
+    // On i386 the final record can lack four bytes of linker padding. In v10
+    // the third value-site count fills that space, so all 48 bytes are required.
+    let tail = if arch == Architecture::I386 && version != Some(10) && data.len() % 8 == 4 {
+        4
+    } else {
+        0
+    };
+    let count = |record: &[u8], offset: usize| {
+        endian.read_u32(
+            record[offset..offset + 4]
+                .try_into()
+                .expect("four counter count bytes"),
+        )
+    };
+    // Without a version, the section length alone can fit several layouts.
+    // Each instrumented function must have at least one counter.
+    let mut matching = candidates.iter().copied().filter(|&(stride, offset)| {
+        (data.len() + tail) % stride == 0
+            && data.chunks(stride).all(|record| count(record, offset) != 0)
+    });
+    let Some((stride, offset)) = matching.next() else {
+        anyhow::bail!("invalid profile data section ({} bytes)", data.len());
+    };
+    anyhow::ensure!(matching.next().is_none(), "ambiguous profile data layout");
+
+    Ok(data
+        .chunks(stride)
+        .map(|record| ProfileData {
+            name_md5: endian.read_u64(record[..8].try_into().expect("eight name hash bytes")),
+            structural_hash: endian
+                .read_u64(record[8..16].try_into().expect("eight function hash bytes")),
+            counters_len: count(record, offset),
+        })
+        .collect())
 }
 
 fn parse_profile_counters<'data, R: ReadRef<'data>>(
@@ -735,6 +782,73 @@ mod tests {
         compute_hash, InstrProfRecord, NamedInstrProfRecord,
     };
     use std::sync::Arc;
+
+    /// Even when NumCounters fits, the rest of the record must be present.
+    #[test]
+    fn incomplete_profile_data_records_return_errors() {
+        let mut data = [0; 96];
+        data[40] = 2;
+        data[48] = 1; // The next name hash could look like NumCounters in a 64-byte layout.
+        data[88] = 3;
+        for len in [1, 40, 41, 44, 47, 49, 64, 95] {
+            assert!(
+                parse_profile_data(
+                    &data[..len],
+                    Endianness::Little,
+                    Architecture::X86_64,
+                    Some(8)
+                )
+                .is_err(),
+                "accepted a partial record at length {}",
+                len
+            );
+        }
+    }
+
+    /// Clang 18's i386 object ends immediately after NumBitmapBytes.
+    #[test]
+    fn i386_profile_record_can_end_before_alignment_padding() {
+        let mut data = [0; 44];
+        data[32] = 2;
+        let records = parse_profile_data(&data, Endianness::Little, Architecture::I386, None)
+            .expect("complete i386 record");
+        assert_eq!(records[0].counters_len, 2);
+    }
+
+    /// Clang 22 emits 48-byte records on 32-bit targets with NumCounters
+    /// at byte 32, unlike a 48-byte record from an older 64-bit object.
+    #[test]
+    fn profile_data_uses_target_pointer_width_and_byte_order() {
+        let mut data = [0; 48];
+        data[..8].copy_from_slice(&0x1234u64.to_be_bytes());
+        data[8..16].copy_from_slice(&0x5678u64.to_be_bytes());
+        data[32..36].copy_from_slice(&3u32.to_be_bytes());
+        let records = parse_profile_data(&data, Endianness::Big, Architecture::PowerPc, None)
+            .expect("32-bit big-endian profile data");
+        assert_eq!(
+            records,
+            [ProfileData {
+                name_md5: 0x1234,
+                structural_hash: 0x5678,
+                counters_len: 3,
+            }]
+        );
+    }
+
+    /// A stripped binary can have a section length divisible by both 48 and 64.
+    #[test]
+    fn profile_data_without_version_checks_record_boundaries() {
+        let mut data = [0; 192];
+        for (record, count) in data.chunks_exact_mut(64).zip([2u32, 1, 3]) {
+            record[48..52].copy_from_slice(&count.to_le_bytes());
+        }
+        let records = parse_profile_data(&data, Endianness::Little, Architecture::X86_64, None)
+            .expect("three complete 64-byte records");
+        assert_eq!(
+            records.iter().map(|r| r.counters_len).collect::<Vec<_>>(),
+            [2, 1, 3]
+        );
+    }
 
     /// The object owns the filename encoding, independent of the profile used for counts.
     #[test]
@@ -837,6 +951,51 @@ mod tests {
                 ]
             );
         }
+    }
+
+    /// Clang maps both the condition and its branch outcomes to the same source span.
+    #[test]
+    fn branch_outcomes_do_not_add_to_condition_hits() {
+        let paths = [PathBuf::from("b.c")];
+        for branch in [
+            &[32, 5, 2][..],      // branch with true and false counters
+            &[48, 5, 2, 1, 0, 0], // MC/DC branch with additional condition IDs
+        ] {
+            let bytes = [
+                &[3, 1, 2, 7, 0, 15][..], // three regions, condition at 2:7..2:15
+                branch,
+                &[0, 7, 0, 15],    // same span as the condition
+                &[5, 1, 5, 0, 13], // true arm at 3:5..3:13
+            ]
+            .concat();
+            let (_, regions) =
+                parse_mapping_regions(&bytes, &[0], &mut vec![]).expect("valid mapping regions");
+            let mut report = CoverageReport::default();
+            for (region, count) in regions.iter().zip([10, 3, 3]) {
+                report.insert_region(&paths, "main", region, count);
+            }
+            let result = &report.files[&paths[0]];
+            assert_eq!(result.hits[&regions[0].loc], 10);
+            assert_eq!(result.hits_by_function["main"][&regions[0].loc], 10);
+            assert_eq!(result.hits_for_line(2), Some(10));
+            assert_eq!(result.hits[&regions[2].loc], 3);
+        }
+    }
+
+    /// Clang emits a skipped region for an #if 0 block inside an instrumented function.
+    #[test]
+    fn skipped_region_inside_function() {
+        let bytes = [
+            2, // region count
+            1, 1, 16, 6, 2, // function body at 1:16..7:2
+            16, 1, 1, 3, 7, // #if 0 through #endif at 2:1..5:7
+        ];
+        let (_, regions) =
+            parse_mapping_regions(&bytes, &[0], &mut vec![]).expect("valid mapping regions");
+        assert_eq!(regions[0].kind, RegionKind::Code);
+        assert_eq!(regions[0].count, Counter::instrumentation(0));
+        assert_eq!(regions[1].kind, RegionKind::Skipped);
+        assert_eq!(regions[1].count, Counter::default());
     }
 
     /// Clang marks the gap between an if condition and its body in the end column.
