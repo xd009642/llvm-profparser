@@ -260,6 +260,23 @@ impl InstrumentationProfile {
         for func in &other.records {
             self.merge_record(func);
         }
+        self.restore_latest_versions(other);
+    }
+
+    fn restore_latest_versions(&mut self, other: &Self) {
+        if other.record_name_lookup.len() == other.records.len() {
+            return;
+        }
+
+        // Records stay in insertion order when a version receives more counts.
+        // Resolve the source's latest version by key since our indices can differ.
+        for &index in other.record_name_lookup.values() {
+            let record = &other.records[index];
+            if let (Some(name), Some(_)) = (&record.name, record.name_hash) {
+                let merged = self.record_key_lookup[&(name.clone(), record.hash)];
+                self.record_name_lookup.insert(name.clone(), merged);
+            }
+        }
     }
 
     pub fn merge_record(&mut self, record: &NamedInstrProfRecord) {
@@ -290,6 +307,7 @@ impl InstrumentationProfile {
         for record in &other.records {
             self.try_merge_record(record)?;
         }
+        self.restore_latest_versions(other);
         Ok(())
     }
 
@@ -816,6 +834,37 @@ mod tests {
             Some(7)
         );
     }
+
+    /// Revisiting a version makes it the latest contribution without moving its record.
+    #[test]
+    fn merging_a_profile_preserves_its_latest_version() {
+        let mut source = InstrumentationProfile::default();
+        source.merge_record(&record(1, &[1]));
+        source.merge_record(&record(2, &[1, 1]));
+        source.merge_record(&record(1, &[2]));
+        let hash = compute_hash("function");
+        let latest = record(1, &[3]);
+        assert_eq!(source.find_record_by_name("function"), Some(&latest));
+
+        let mut copy = InstrumentationProfile::default();
+        copy.merge(&source);
+        assert_eq!(copy.find_record_by_name("function"), Some(&latest));
+        assert_eq!(copy.find_record_by_hash(hash), Some(&latest));
+        assert_eq!(copy, source);
+
+        // The destination can store the versions in a different order.
+        let mut existing = InstrumentationProfile::default();
+        existing.merge_record(&record(2, &[3, 4]));
+        existing
+            .try_merge(&source)
+            .expect("matching counter layouts");
+        assert_eq!(existing.find_record_by_name("function"), Some(&latest));
+        assert_eq!(
+            existing.find_record_by_hashes(hash, 2),
+            Some(&record(2, &[4, 5]))
+        );
+    }
+
     /// LLVM's counter-mismatch fixture is displayable but cannot be merged safely.
     #[test]
     fn duplicate_records_reject_incompatible_counter_layouts() {

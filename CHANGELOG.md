@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fix gap regions being incorrectly decoded as code regions with invalid end columns. 
 - Fix loss of instrumentation flags when merging into an empty profile. 
 - Fix Rust symbol backreferences when stripping crate hashes.
+- Preserve the latest function version in name and name-hash lookups after merging profiles.
 
 ## [0.16.0]
 ### Fixed
