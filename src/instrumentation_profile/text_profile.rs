@@ -1,7 +1,7 @@
 use crate::instrumentation_profile::types::*;
 use crate::instrumentation_profile::{InstrProfReader, ParseResult};
 use nom::branch::alt;
-use nom::bytes::complete::{tag, take_until, take_while1};
+use nom::bytes::complete::{tag, take_while1};
 use nom::character::{
     complete::{line_ending, not_line_ending, one_of},
     is_digit, is_hex_digit,
@@ -97,8 +97,14 @@ fn read_digit(s: &[u8]) -> ParseResult<'_, u64> {
 }
 
 fn indirect_value_site(s: &[u8]) -> ParseResult<'_, (&[u8], u64)> {
-    tuple((take_until(":"), tag(":"), take_while1(is_digit)))(s)
-        .map(|(b, v)| (b, (v.0, str_to_digit(v.2))))
+    // Internal-linkage targets can include a filename prefix such as "bar.cc:bar".
+    let (_, line) = not_line_ending(s)?;
+    let separator = line
+        .iter()
+        .rposition(|&b| b == b':')
+        .ok_or_else(|| Err::Error(VerboseError::from_error_kind(s, ErrorKind::Tag)))?;
+    let (rest, count) = take_while1(is_digit)(&s[separator + 1..])?;
+    Ok((rest, (&line[..separator], str_to_digit(count))))
 }
 
 fn memop_value_site(s: &[u8]) -> ParseResult<'_, (u64, u64)> {
@@ -513,6 +519,31 @@ foo2:20000
             }]
         );
         assert!(value_data.mem_op_sizes.is_empty());
+    }
+
+    /// Only the last colon on each target line separates the name from its count.
+    #[test]
+    fn indirect_call_targets_can_contain_colons() {
+        let profile = crate::parse_bytes(
+            b"main\n16650\n1\n2\n1\n0\n1\n2\nbar.cc:bar:100\r\nother.cc:ns::target:42",
+        )
+        .expect("parse indirect targets with qualified names");
+        let data = profile.records()[0]
+            .record
+            .data
+            .as_ref()
+            .expect("value data");
+        let targets: Vec<_> = data.indirect_callsites[0]
+            .iter()
+            .map(|target| (target.value, target.count))
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                (compute_hash("bar.cc:bar"), 100),
+                (compute_hash("other.cc:ns::target"), 42)
+            ]
+        );
     }
 
     /// Parses LLVM text-format memory operation size value profile records.

@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Index text profile symbols by name hash to preserve distinct functions.
 - Resolve relative coverage paths consistently in compressed and uncompressed filename lists.
 - Parse indirect call and memory operation value sites in raw profiles.
+- Accept colons in indirect call target names in text profiles.
 
 ## [0.16.0]
 ### Fixed
