@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Fixed
+- Duplicate function record objects causing lost coverage 
+- Counter section not in data record order caused incorrect parsing 
+- Fix gap regions being incorrectly decoded as code regions with invalid end columns. 
+- Fix loss of instrumentation flags when merging into an empty profile. 
+- Fix Rust symbol backreferences when stripping crate hashes.
+- Preserve the latest function version in name and name-hash lookups after merging profiles.
+- Resolve coverage paths against the recorded compilation directory.
+- Preserve function names in big-endian raw profiles with unused symbols.
+- Match raw profile records to function names by hash regardless of order.
+- Preserve the instrumentation level when parsing `:not_entry_first`.
+- Return an error when parsing a truncated raw profile.
+- Decode coverage filenames using the object's coverage map version.
+- Return an error for path remappings without a destination.
+- Stop text profile comments at the first line ending or end of file.
+- Preserve all function versions sharing a name in indexed profiles.
+- Preserve coverage and name-hash lookups for profiles built with `push_record`.
+- Accept a final text profile header tag without a trailing newline.
+
 ## [0.16.0]
 ### Fixed
 - Duplicate profile merging and hash lookup are fixed, profiles now normalised and counts not

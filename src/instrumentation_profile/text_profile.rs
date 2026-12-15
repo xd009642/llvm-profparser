@@ -1,9 +1,9 @@
 use crate::instrumentation_profile::types::*;
 use crate::instrumentation_profile::{InstrProfReader, ParseResult};
 use nom::branch::alt;
-use nom::bytes::complete::{tag, tag_no_case, take_until, take_while1};
+use nom::bytes::complete::{tag, take_until, take_while1};
 use nom::character::{
-    complete::{line_ending, one_of},
+    complete::{line_ending, not_line_ending, one_of},
     is_digit, is_hex_digit,
 };
 use nom::combinator::eof;
@@ -69,31 +69,19 @@ fn strip_whitespace(s: &[u8]) -> ParseResult<'_, ()> {
 }
 
 fn strip_comments(s: &[u8]) -> ParseResult<'_, ()> {
-    delimited(
-        tag(b"#"),
-        alt((take_until("\r"), take_until("\n"))),
-        line_ending,
-    )(s)
-    .map(|(b, _)| (b, ()))
+    delimited(tag(b"#"), not_line_ending, alt((line_ending, eof)))(s).map(|(b, _)| (b, ()))
 }
 
 fn skip_to_content(s: &[u8]) -> ParseResult<'_, ()> {
     many0(alt((strip_whitespace, strip_comments)))(s).map(|(b, _)| (b, ()))
 }
 
-fn match_header_tags(s: &[u8]) -> ParseResult<'_, &[u8]> {
-    alt((
-        tag_no_case(IR_TAG),
-        tag_no_case(FE_TAG),
-        tag_no_case(CSIR_TAG),
-        tag_no_case(ENTRY_TAG),
-        take_until("\r"),
-        take_until("\n"),
-    ))(s)
-}
-
 fn parse_header_tags(s: &[u8]) -> ParseResult<'_, Vec<&[u8]>> {
-    many0(delimited(tag(b":"), match_header_tags, line_ending))(s)
+    many0(delimited(
+        tag(b":"),
+        not_line_ending,
+        alt((line_ending, eof)),
+    ))(s)
 }
 
 fn read_line(s: &[u8]) -> ParseResult<'_, &[u8]> {
@@ -236,7 +224,7 @@ impl InstrProfReader for TextInstrProf {
                 data,
             };
             let name = std::str::from_utf8(name).map(Arc::<str>::from).ok();
-            result.push_record(NamedInstrProfRecord {
+            result.push_record_without_symtab(NamedInstrProfRecord {
                 name: name.clone(),
                 name_hash: name.as_ref().map(|name| compute_hash(name.as_bytes())),
                 hash: Some(hash),
@@ -260,13 +248,15 @@ impl InstrProfReader for TextInstrProf {
         let mut has_csir = false;
         let mut entry_first = false;
         for name in &names {
-            if check_tag(name, IR_TAG) | check_tag(name, NOT_ENTRY_TAG) {
+            if check_tag(name, IR_TAG) {
                 is_ir_level = true;
             } else if check_tag(name, CSIR_TAG) {
                 has_csir = true;
                 is_ir_level = true;
             } else if check_tag(name, ENTRY_TAG) {
                 entry_first = true;
+            } else if check_tag(name, NOT_ENTRY_TAG) {
+                entry_first = false;
             } else if !check_tag(name, FE_TAG) {
                 return Err(Err::Failure(VerboseError::from_error_kind(
                     bytes,
@@ -346,8 +336,44 @@ mod tests {
         assert!(header.entry_first);
     }
 
+    /// A final header tag sets the same flags with or without a line ending.
+    #[test]
+    fn final_header_tag_without_newline() {
+        for (header, ir, entry_first) in [
+            (":ir", true, false),
+            ("# Instrument function entry\n:entry_first", false, true),
+            (":ir\n:entry_first\n:not_entry_first", true, false),
+        ] {
+            for ending in ["", "\n", "\r\n"] {
+                let text = format!("{header}{ending}");
+                let profile =
+                    crate::parse_bytes(text.as_bytes()).expect("valid header-only profile");
+                assert!(profile.records().is_empty());
+                assert_eq!(profile.is_ir_level_profile(), ir, "{text:?}");
+                assert_eq!(profile.is_entry_first(), entry_first, "{text:?}");
+            }
+        }
+    }
+
+    /// The last entry-order directive wins without changing the instrumentation level.
+    #[test]
+    fn entry_order_preserves_instrumentation_level() {
+        for (directives, ir, entry_first) in [
+            (":not_entry_first", false, false),
+            (":fe\n:not_entry_first", false, false),
+            (":ir\n:entry_first\n:not_entry_first", true, false),
+            (":ir\n:not_entry_first\n:entry_first", true, true),
+        ] {
+            let input = format!("{directives}\nfoo\n1\n1\n5\n");
+            let profile = crate::parse_bytes(input.as_bytes()).expect("valid text profile");
+            assert_eq!(profile.is_ir_level_profile(), ir, "{directives:?}");
+            assert_eq!(profile.is_entry_first(), entry_first, "{directives:?}");
+        }
+    }
+
     #[test]
     fn invalid_header() {
+        assert!(crate::parse_bytes(b":entry_firs").is_err());
         let bad_header = b"# CSIR flag\n:\n";
         let header = TextInstrProf::parse_header(&bad_header[..]);
         assert!(header.is_err(), "Valid header: {:?}", header);
@@ -365,6 +391,30 @@ mod tests {
         let comment = b"# I am a comment\n";
         let (bytes, _) = strip_comments(comment).unwrap();
         assert_eq!(bytes.len(), 0);
+    }
+
+    /// A later CRLF must not extend an LF comment across intervening records.
+    #[test]
+    fn comments_stop_at_the_first_line_ending() {
+        for separator in ["# d\r\n", ""] {
+            let text = format!("# c\nfoo\n1\n1\n5\n\n{separator}bar\r\n2\r\n1\r\n7\r\n");
+            let profile = crate::parse_bytes(text.as_bytes()).expect("mixed line endings");
+            let records: Vec<_> = profile
+                .records()
+                .iter()
+                .map(|r| (r.name(), r.counts()))
+                .collect();
+            assert_eq!(records, [(Some("foo"), &[5][..]), (Some("bar"), &[7][..])]);
+        }
+    }
+
+    /// The last comment can end at EOF without a trailing newline.
+    #[test]
+    fn final_comment_without_newline() {
+        let profile =
+            crate::parse_bytes(b"foo\n1\n1\n5\n# last comment").expect("valid trailing comment");
+        assert_eq!(profile.records().len(), 1);
+        assert_eq!(profile.records()[0].name(), Some("foo"));
     }
 
     #[test]

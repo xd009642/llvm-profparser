@@ -65,10 +65,8 @@ impl Symtab {
         self.len() == 0
     }
 
-    /// Some formats such as the Raw profiles have configurable endianness. I think these may
-    /// require a matching endian hash. However, this doesn't seem to be represented in any of the
-    /// llvm test files so is largely a mystery. Computes a little endian hash unless specified
-    /// otherwise.
+    /// Interpret the first eight MD5 bytes in the specified byte order.
+    /// LLVM name references use the little-endian default on all targets.
     pub fn add_func_name(&mut self, name: Arc<str>, endianness: Option<Endianness>) {
         let hash = match endianness {
             Some(Endianness::Big) => compute_be_hash(name.as_bytes()),
@@ -189,7 +187,16 @@ impl InstrumentationProfile {
         &self.records
     }
 
+    /// Appends a record without merging counts and indexes its name hash when supplied.
     pub fn push_record(&mut self, record: NamedInstrProfRecord) {
+        if let (Some(name), Some(hash)) = (&record.name, record.name_hash) {
+            self.symtab.add_func_name_with_hash(name.clone(), hash);
+        }
+        self.push_record_without_symtab(record);
+    }
+
+    /// Raw and text readers and profile merges manage their own symbol table entries.
+    pub(super) fn push_record_without_symtab(&mut self, record: NamedInstrProfRecord) {
         if let Some(name) = record.name.as_ref() {
             self.record_key_lookup
                 .insert((name.clone(), record.hash), self.records.len());
@@ -242,12 +249,40 @@ impl InstrumentationProfile {
         self.fn_entry_only
     }
 
-    pub fn merge(&mut self, other: &Self) {
-        if self.version.is_none() && other.version.is_some() {
-            self.version = other.version;
+    fn merge_metadata(&mut self, other: &Self) {
+        // Text profiles can specify an instrumentation level without a format version.
+        self.version = self.version.or(other.version);
+        if self.is_empty() {
+            self.is_ir |= other.is_ir;
+            self.has_csir |= other.has_csir;
+            self.is_entry_first |= other.is_entry_first;
+            self.is_byte_coverage |= other.is_byte_coverage;
+            self.fn_entry_only |= other.fn_entry_only;
+            self.memory_profiling |= other.memory_profiling;
         }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.merge_metadata(other);
         for func in &other.records {
             self.merge_record(func);
+        }
+        self.restore_latest_versions(other);
+    }
+
+    fn restore_latest_versions(&mut self, other: &Self) {
+        if other.record_name_lookup.len() == other.records.len() {
+            return;
+        }
+
+        // Records stay in insertion order when a version receives more counts.
+        // Resolve the source's latest version by key since our indices can differ.
+        for &index in other.record_name_lookup.values() {
+            let record = &other.records[index];
+            if let (Some(name), Some(_)) = (&record.name, record.name_hash) {
+                let merged = self.record_key_lookup[&(name.clone(), record.hash)];
+                self.record_name_lookup.insert(name.clone(), merged);
+            }
         }
     }
 
@@ -261,7 +296,7 @@ impl InstrumentationProfile {
                     return;
                 }
             }
-            self.push_record(record.clone());
+            self.push_record_without_symtab(record.clone());
         }
     }
 
@@ -275,12 +310,11 @@ impl InstrumentationProfile {
     }
 
     pub(crate) fn try_merge(&mut self, other: &Self) -> std::io::Result<()> {
-        if self.version.is_none() && other.version.is_some() {
-            self.version = other.version;
-        }
+        self.merge_metadata(other);
         for record in &other.records {
             self.try_merge_record(record)?;
         }
+        self.restore_latest_versions(other);
         Ok(())
     }
 
@@ -749,6 +783,21 @@ mod tests {
         }
     }
 
+    /// Name-hash lookup follows the latest version while coverage can select either layout.
+    #[test]
+    fn pushed_records_are_indexed_by_name_hash() {
+        let mut profile = InstrumentationProfile::default();
+        let first = record(7, &[2, 0]);
+        let second = record(8, &[5]);
+        profile.push_record(first.clone());
+        profile.push_record(second.clone());
+
+        let hash = compute_hash("function");
+        assert_eq!(profile.find_record_by_hash(hash), Some(&second));
+        assert_eq!(profile.find_record_by_hashes(hash, 7), Some(&first));
+        assert_eq!(profile.find_record_by_hashes(hash, 8), Some(&second));
+    }
+
     /// Normalization combines duplicate contributions independent of ordering.
     #[test]
     fn duplicate_records_sum_counters_in_either_order() {
@@ -807,6 +856,37 @@ mod tests {
             Some(7)
         );
     }
+
+    /// Revisiting a version makes it the latest contribution without moving its record.
+    #[test]
+    fn merging_a_profile_preserves_its_latest_version() {
+        let mut source = InstrumentationProfile::default();
+        source.merge_record(&record(1, &[1]));
+        source.merge_record(&record(2, &[1, 1]));
+        source.merge_record(&record(1, &[2]));
+        let hash = compute_hash("function");
+        let latest = record(1, &[3]);
+        assert_eq!(source.find_record_by_name("function"), Some(&latest));
+
+        let mut copy = InstrumentationProfile::default();
+        copy.merge(&source);
+        assert_eq!(copy.find_record_by_name("function"), Some(&latest));
+        assert_eq!(copy.find_record_by_hash(hash), Some(&latest));
+        assert_eq!(copy, source);
+
+        // The destination can store the versions in a different order.
+        let mut existing = InstrumentationProfile::default();
+        existing.merge_record(&record(2, &[3, 4]));
+        existing
+            .try_merge(&source)
+            .expect("matching counter layouts");
+        assert_eq!(existing.find_record_by_name("function"), Some(&latest));
+        assert_eq!(
+            existing.find_record_by_hashes(hash, 2),
+            Some(&record(2, &[4, 5]))
+        );
+    }
+
     /// LLVM's counter-mismatch fixture is displayable but cannot be merged safely.
     #[test]
     fn duplicate_records_reject_incompatible_counter_layouts() {
@@ -833,6 +913,40 @@ mod tests {
             std::io::ErrorKind::InvalidData
         );
     }
+
+    /// Empty inputs must not change the instrumentation level or counter layout.
+    #[test]
+    fn empty_profile_preserves_ir_metadata() {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/profdata/llvm-17");
+        let empty = dir.join("empty.proftext");
+        for file in [
+            "basic.profraw",
+            "IR_profile.proftext",
+            "CSIR_profile.proftext",
+            "header-directives-1.proftext",
+        ] {
+            let path = dir.join(file);
+            let input = crate::parse(&path).expect("valid IR fixture");
+            let mut direct = InstrumentationProfile::default();
+            direct.merge(&input);
+            for merged in [
+                direct,
+                crate::merge_profiles(&[&empty, &path]).expect("empty first"),
+                crate::merge_profiles(&[&path, &empty]).expect("empty last"),
+            ] {
+                assert_eq!(merged.get_level(), InstrumentationLevel::Ir, "{file}");
+                assert_eq!(merged.version(), input.version());
+                assert_eq!(
+                    merged.has_csir_level_profile(),
+                    input.has_csir_level_profile()
+                );
+                assert_eq!(merged.is_entry_first(), input.is_entry_first());
+                assert_eq!(merged.records(), input.records());
+            }
+        }
+    }
+
     /// Text profiles omit the raw format version, which a later raw input supplies.
     #[test]
     fn checked_merge_retains_version_from_later_profile() {

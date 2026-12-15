@@ -2,20 +2,16 @@ use crate::instrumentation_profile::*;
 use crate::util::parse_string_ref;
 use core::hash::Hash;
 use nom::bytes::complete::take;
-use nom::error::ParseError;
+use nom::error::{ErrorKind, ParseError};
 use nom::lib::std::ops::RangeFrom;
-use nom::number::streaming::{u16 as nom_u16, u32 as nom_u32, u64 as nom_u64};
+use nom::number::complete::{u16 as nom_u16, u32 as nom_u32, u64 as nom_u64};
 use nom::number::Endianness;
-use nom::{
-    error::{ContextError, ErrorKind},
-    Err,
-};
-use nom::{InputIter, InputLength, Slice};
+use nom::{Err, InputIter, InputLength, Slice};
 use std::convert::TryInto;
 use std::fmt::{Debug, Display};
 use std::mem::size_of;
 use std::sync::Arc;
-use tracing::{debug, error, trace};
+use tracing::{debug, trace};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum RawProfileError {
@@ -135,12 +131,6 @@ pub struct ProfileData<T> {
     num_bitmap_bytes: u32,
 }
 
-impl<T> ProfileData<T> {
-    fn len(&self) -> usize {
-        16 + 4 + (2 * (ValueKind::MemOpSize as usize + 1)) + 3 * size_of::<T>()
-    }
-}
-
 impl Header {
     pub fn max_counters_len(&self) -> i64 {
         ((8 * self.counters_len) + self.padding_bytes_after_counters) as i64
@@ -217,87 +207,38 @@ where
     fn read_raw_counts<'a>(
         header: &Header,
         data: &ProfileData<T>,
-        counter_offset: i64,
-        mut bytes: &'a [u8],
+        bytes: &'a [u8],
     ) -> ParseResult<'a, InstrProfRecord> {
-        let max_counters = header.max_counters_len();
-        // From LLVM coverage mapping version 8 relative counter offsets are allowed which can be
-        // signed
-        // num 2 max 24 offset 7 counters len 3
-        trace!(
-            "Reading raw counts offset: {} max: {}. data {:?}",
-            counter_offset,
-            max_counters,
-            data
-        );
-        if data.num_counters == 0
-            || max_counters < 0
-            || counter_offset < 0
-            || counter_offset as u64 >= (header.counters_len * header.counter_size() as u64)
-            || data.num_counters as i64 > max_counters
-            || (header.version < 8 && counter_offset < 0)
-            || counter_offset > max_counters
-            || counter_offset + data.num_counters as i64 > max_counters
-        {
-            error!("consistency check for reading counts failed");
-            //Err(Err::Failure(Error::new(bytes, ErrorKind::Satisfy))) TODO
-            Err(Err::Failure(VerboseError::from_error_kind(
+        let num_counters = data.num_counters as usize;
+        let width = header.counter_size();
+        if num_counters == 0 || num_counters > bytes.len() / width {
+            return Err(Err::Failure(VerboseError::from_error_kind(
                 bytes,
                 ErrorKind::Satisfy,
-            )))
-        } else if counter_offset as usize > bytes.len() {
-            let pos = &bytes[bytes.len()..];
-            let inner = VerboseError::from_error_kind(pos, ErrorKind::Eof);
-            Err(Err::Failure(VerboseError::add_context(
-                pos,
-                "end of file reached before counters offset",
-                inner,
-            )))
+            )));
+        }
+        let (raw, rest) = bytes.split_at(num_counters * width);
+        let counts = if header.has_byte_coverage() {
+            raw.iter().map(|&byte| u64::from(byte == 0)).collect()
         } else {
-            let mut counts = Vec::<u64>::with_capacity(data.num_counters as usize);
-            bytes = &bytes[(counter_offset as usize)..];
-            if header.has_byte_coverage() {
-                if data.num_counters as usize > bytes.len() {
-                    let pos = &bytes[bytes.len()..];
-                    return Err(Err::Failure(VerboseError::from_error_kind(
-                        pos,
-                        ErrorKind::Eof,
-                    )));
-                }
-                for _ in 0..(data.num_counters as usize) {
-                    let counter = bytes[0];
-                    bytes = &bytes[1..];
-                    counts.push((counter == 0) as u64);
-                }
-            } else {
-                let counters_bytes = data.num_counters as usize * size_of::<u64>();
-                if counters_bytes > bytes.len() {
-                    let pos = &bytes[bytes.len()..];
-                    return Err(Err::Failure(VerboseError::from_error_kind(
-                        pos,
-                        ErrorKind::Eof,
-                    )));
-                }
-                for _ in 0..(data.num_counters as usize) {
-                    let (count_bytes, remaining) = bytes.split_at(size_of::<u64>());
-                    bytes = remaining;
-                    let count_bytes = count_bytes
-                        .try_into()
-                        .expect("split_at returned exactly eight counter bytes");
-                    let counter = match header.endianness {
-                        Endianness::Little => u64::from_le_bytes(count_bytes),
-                        Endianness::Big => u64::from_be_bytes(count_bytes),
-                        Endianness::Native => u64::from_ne_bytes(count_bytes),
-                    };
-                    counts.push(counter);
-                }
-            }
-            let record = InstrProfRecord {
+            raw.chunks_exact(size_of::<u64>())
+                .map(|chunk| {
+                    let counter = chunk.try_into().expect("exactly eight counter bytes");
+                    match header.endianness {
+                        Endianness::Little => u64::from_le_bytes(counter),
+                        Endianness::Big => u64::from_be_bytes(counter),
+                        Endianness::Native => u64::from_ne_bytes(counter),
+                    }
+                })
+                .collect()
+        };
+        Ok((
+            rest,
+            InstrProfRecord {
                 counts,
                 ..Default::default()
-            };
-            Ok((bytes, record))
-        }
+            },
+        ))
     }
 
     fn read_value_profiling_data<'a>(
@@ -345,11 +286,12 @@ where
                 )));
             }
             input = &bytes[(header.binary_ids_len as usize)..];
+            let data_start = input.len();
             let mut data_section = Vec::with_capacity(header.data_len as usize);
             for _ in 0..header.data_len {
                 let (bytes, data) = ProfileData::<T>::parse(input, &header)?;
                 debug!("Parsed data section {:?}", data);
-                data_section.push(data);
+                data_section.push((data, data_start - input.len()));
                 // ProfileData contains uint64 fields, so its alignment is 8 bytes even when its
                 // pointer fields are 32-bit. V11's 64-bit layout ends at 72 bytes, but its 32-bit
                 // layout ends at 52 bytes and therefore retains 4 bytes of tail padding. Missing
@@ -362,47 +304,43 @@ where
                     input = bytes;
                 }
             }
-            let bytes = match take(header.padding_bytes_before_counters as usize)(input) {
-                Ok((b, _)) => b,
-                Err(e) => {
-                    error!("Failed to skip padding bytes");
-                    return Err(e);
-                }
-            };
-            input = bytes;
-            let mut counters = Vec::with_capacity(data_section.len());
-            let mut counters_delta = header.counters_delta;
-
-            // Okay so the counters section looks a bit hairy. So as a brief explanation.
-            // 1. The base offset is from CountersStart pointer to entry of the record. Meaning
-            //    doing a nom type parsing we need to keep track of the total offset as counter
-            //    records can be offset in the middle of the counter list.
-            // 2. Also there may be some padding bytes before the last counter and end of counters
-            //    section. This needs to be applied as well as padding_bytes_after_counters for
-            //    total padding
-            let mut total_offset = 0;
-            let remaining_before_counters = input.len();
-            for data in &data_section {
-                let counters_offset = if header.version() == 8 {
-                    // Why oh why!?
-                    (data.counter_ptr.into() as i64 - counters_delta as i64) - total_offset
-                } else {
-                    0
-                };
-                let (bytes, record) = Self::read_raw_counts(&header, data, counters_offset, input)?;
-                debug!("Read counter record {:?}", record);
-                total_offset +=
-                    counters_offset + (record.counts.len() * header.counter_size()) as i64;
-                counters_delta -= data.len() as u64;
-                counters.push(record);
-                input = bytes;
+            let (bytes, _) = take(header.padding_bytes_before_counters as usize)(input)?;
+            let width = header.counter_size();
+            if header.counters_len > (bytes.len() / width) as u64 {
+                return Err(Err::Failure(VerboseError::from_error_kind(
+                    bytes,
+                    ErrorKind::Eof,
+                )));
             }
-            let counters_end = header.padding_bytes_after_counters as usize
-                + (header.counters_len as usize * header.counter_size())
-                - (remaining_before_counters - input.len());
-            debug!("Applying padding bytes after counters");
-            let (bytes, _) = take(counters_end)(input)?;
+            let (counter_section, bytes) = bytes.split_at(header.counters_len as usize * width);
+            let (bytes, _) = take(header.padding_bytes_after_counters as usize)(bytes)?;
             input = bytes;
+
+            let mut counters = Vec::with_capacity(data_section.len());
+            let mut remaining = counter_section;
+            for (data, data_offset) in &data_section {
+                // Since v8, CounterPtr is relative to this record, while CountersDelta
+                // is relative to the first. Both can encode negative displacements.
+                // Each range is independent of the previous record's counter position.
+                let bytes = if version_num >= 8 {
+                    let delta = header.counters_delta.wrapping_sub(*data_offset as u64);
+                    let offset = data.counter_ptr.into().wrapping_sub(delta);
+                    trace!("Reading raw counts at offset {}", offset);
+                    if offset > counter_section.len() as u64 {
+                        return Err(Err::Failure(VerboseError::from_error_kind(
+                            counter_section,
+                            ErrorKind::Satisfy,
+                        )));
+                    }
+                    &counter_section[offset as usize..]
+                } else {
+                    remaining
+                };
+                let (rest, record) = Self::read_raw_counts(&header, data, bytes)?;
+                debug!("Read counter record {:?}", record);
+                counters.push(record);
+                remaining = rest;
+            }
 
             // compiler-rt writes the body as: data, PaddingBytesBeforeCounters, counters,
             // PaddingBytesAfterCounters, bitmap, PaddingBytesAfterBitmapBytes, uniform counters,
@@ -433,61 +371,47 @@ where
                 input = bytes;
             }
 
-            let end_length = input.len() - header.names_len as usize;
-            let mut names_section = Vec::with_capacity(data_section.len());
-            while input.len() > end_length {
-                let (new_bytes, names) = parse_string_ref(input)?;
+            let (bytes, mut names_section) = take(header.names_len as usize)(input)?;
+            // The linker can reorder records independently of the names, even
+            // when both sections have the same number of entries. NameRef uses
+            // the first eight MD5 bytes as a little-endian u64 on every target.
+            while !names_section.is_empty() {
+                let (rest, names) = parse_string_ref(names_section)?;
                 debug!(
                     "Complete names string: '{}'. Read {} bytes",
                     names,
-                    input.len() - new_bytes.len()
+                    names_section.len() - rest.len()
                 );
-                input = new_bytes;
+                names_section = rest;
                 for name in names.split(INSTR_PROF_NAME_SEP) {
                     debug!("Symbol name parsed: '{}'", name);
-                    names_section.push(Arc::from(name));
-                }
-            }
-            let mut symtab = Symtab::with_capacity(data_section.len());
-            if names_section.len() == data_section.len() {
-                // Raw profile records carry the name hash as `name_ref`, and LLVM emits the names
-                // section in record order. Reusing that key avoids hashing every function name.
-                for (data, name) in data_section.iter().zip(names_section) {
-                    symtab.add_func_name_with_hash(name, data.name_ref);
-                }
-            } else {
-                for name in names_section {
-                    symtab.add_func_name(name, Some(header.endianness));
+                    result
+                        .symtab
+                        .add_func_name(Arc::from(name), Some(Endianness::Little));
                 }
             }
             let padding = get_num_padding_bytes(header.names_len);
-            let (bytes, _) = take(padding)(input)?;
+            let (bytes, _) = take(padding)(bytes)?;
             input = bytes;
-            for (data, mut record) in data_section.iter().zip(counters.drain(..)) {
+            for ((data, _), mut record) in data_section.iter().zip(counters.drain(..)) {
                 let (bytes, _) =
                     Self::read_value_profiling_data(&header, data, input, &mut record)?;
                 input = bytes;
-                let name = symtab.names.get(&data.name_ref).cloned();
+                let name = result.symtab.names.get(&data.name_ref).cloned();
                 let (hash, name_hash) = if name.is_some() {
-                    // Previously this function calculated the function hash itself to be
-                    // ultra-defensive against the profraw format changing hash calculation method
-                    // so we try not to rely on reimplementing it. However, md5::compute was more
-                    // expensive than initially assumed and using the precomputed one reduces
-                    // runtime by 25% on benchmarks
                     (Some(data.func_hash), Some(data.name_ref))
                 } else {
                     (None, None)
                 };
                 debug!("Parsed record: {:?} {:?} {:?}", name, hash, record);
 
-                result.push_record(NamedInstrProfRecord {
+                result.push_record_without_symtab(NamedInstrProfRecord {
                     name,
                     name_hash,
                     hash,
                     record,
                 });
             }
-            result.symtab = symtab;
             Ok((input, result))
         } else {
             // Okay return an error here
@@ -669,6 +593,132 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Once the magic identifies a raw profile, a short read anywhere in this
+    /// single-profile fixture must return an error.
+    #[test]
+    fn truncated_raw_profile_returns_error() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/profdata/llvm-15/basic.profraw");
+        let bytes = std::fs::read(path).expect("read raw profile fixture");
+        crate::parse_bytes(&bytes).expect("complete raw profile");
+        for len in 8..bytes.len() {
+            assert!(
+                crate::parse_bytes(&bytes[..len]).is_err(),
+                "prefix length {}",
+                len
+            );
+        }
+    }
+
+    /// A linker can reorder data records independently of the names section.
+    /// Two structural versions can also share a NameRef while another name is unused.
+    #[test]
+    fn raw_record_names_follow_name_refs() {
+        for (second_name, names) in [("bar", b"bar\x01foo"), ("foo", b"foo\x01bar")] {
+            // LLVM v7, two 48-byte records and one counter per record.
+            let mut bytes = Vec::new();
+            for value in [u64::MAGIC, 7, 0, 2, 0, 2, 0, 9, 0x1000, 0, 1] {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            for (name, hash, ptr) in [("foo", 1, 0x1000), (second_name, 2, 0x1008)] {
+                for value in [compute_hash(name), hash, ptr, 0, 0] {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                bytes.extend_from_slice(&1u32.to_le_bytes());
+                bytes.extend_from_slice(&[0; 4]);
+            }
+            bytes.extend_from_slice(&10u64.to_le_bytes());
+            bytes.extend_from_slice(&20u64.to_le_bytes());
+            bytes.extend_from_slice(&[7, 0]);
+            bytes.extend_from_slice(names);
+            bytes.extend_from_slice(&[0; 7]);
+
+            let profile = crate::parse_bytes(&bytes).expect("valid v7 raw profile");
+            let records = profile.records();
+            assert_eq!(records[0].name(), Some("foo"));
+            assert_eq!(records[0].hash, Some(1));
+            assert_eq!(records[0].counts(), &[10]);
+            assert_eq!(records[1].name(), Some(second_name));
+            assert_eq!(records[1].hash, Some(2));
+            assert_eq!(records[1].counts(), &[20]);
+            assert_eq!(profile.symtab.get(compute_hash("bar")), Some("bar"));
+        }
+    }
+
+    /// NameRef has the same value on both targets even though the raw profile
+    /// stores it in the target's byte order.
+    #[test]
+    fn big_endian_raw_profile_resolves_names_with_unused_symbols() {
+        // LLVM v7, one 48-byte record. Clang emits this NameRef for foo on s390x.
+        let name_ref: u64 = 0x5cf8_c24c_db18_bdac;
+        let mut bytes = Vec::new();
+        for value in [u64::MAGIC, 7, 0, 1, 0, 1, 0, 12, 48, 0, 1] {
+            bytes.extend_from_slice(&value.to_be_bytes());
+        }
+        for value in [name_ref, 0x1234, 48, 0, 0] {
+            bytes.extend_from_slice(&value.to_be_bytes());
+        }
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&42u64.to_be_bytes());
+        bytes.extend_from_slice(b"\x0a\x00unused\x01foo\0\0\0\0");
+
+        let profile = crate::parse_bytes(&bytes).expect("valid big-endian raw profile");
+        let record = &profile.records()[0];
+        assert_eq!(record.name(), Some("foo"));
+        assert_eq!(record.hash, Some(0x1234));
+        assert_eq!(record.counts(), &[42]);
+        assert_eq!(profile.find_record_by_hash(name_ref), Some(record));
+    }
+
+    // Two 64-byte v10 records, followed by five counters and the names "a" and "b".
+    // Offsets are in bytes from the counter section, but CounterPtr is record-relative.
+    fn v10_profile(a_offset: u64, b_offset: u64, counts: [u64; 5]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let delta = 2 * 64u64;
+        let header = [u64::MAGIC, 10, 0, 2, 0, 5, 0, 0, 0, 5, delta, 0, 0, 0, 0, 1];
+        for value in header {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        for (name, ptr, num_counters) in [
+            ("a", delta + a_offset, 2u32),
+            ("b", delta - 64 + b_offset, 3),
+        ] {
+            for value in [compute_hash(name), 0x99, ptr, 0, 0, 0] {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            bytes.extend_from_slice(&num_counters.to_le_bytes());
+            bytes.extend_from_slice(&[0; 12]);
+        }
+        for count in counts {
+            bytes.extend_from_slice(&count.to_le_bytes());
+        }
+        bytes.extend_from_slice(b"\x03\x00a\x01b\x00\x00\x00");
+        bytes
+    }
+
+    /// Linkers may place counter groups in a different order from the data records.
+    #[test]
+    fn raw_counters_follow_record_pointers() {
+        for bytes in [
+            v10_profile(0, 16, [1, 2, 10, 20, 30]),
+            v10_profile(24, 0, [10, 20, 30, 1, 2]),
+        ] {
+            let profile = crate::parse_bytes(&bytes).expect("valid raw profile");
+            let a = profile.find_record_by_name("a").expect("record a");
+            let b = profile.find_record_by_name("b").expect("record b");
+            assert_eq!(a.counts(), &[1, 2]);
+            assert_eq!(b.counts(), &[10, 20, 30]);
+        }
+    }
+
+    /// A counter range must end within the counter section even if more data follows.
+    #[test]
+    fn raw_counters_cannot_extend_into_names() {
+        let bytes = v10_profile(0, 24, [1, 2, 10, 20, 30]);
+        assert!(crate::parse_bytes(&bytes).is_err());
+    }
 
     /// Duplicate records in the first (and only) raw profile must already be merged.
     #[test]

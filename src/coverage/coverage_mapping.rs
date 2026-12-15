@@ -2,14 +2,16 @@ use crate::coverage::reporting::*;
 use crate::coverage::*;
 use crate::instrumentation_profile::types::*;
 use crate::util::*;
-use anyhow::{bail, Result};
+use anyhow::Result;
 use nom::error::Error as NomError;
 use object::{Endian, Endianness, Object, ObjectSection, ReadCache, ReadRef, Section};
+use rustc_hash::FxHashSet;
 use std::borrow::Cow;
 use std::convert::TryInto;
 use std::error::Error;
 use std::fmt;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use tracing::{debug, error, trace, warn};
@@ -21,17 +23,15 @@ use tracing::{debug, error, trace, warn};
 ///
 /// So what the LLVM one has that this one doesn't yet:
 ///
-/// 1. DenseMap<size_t, DenseSet<size_t>> RecordProvenance
-/// 2. std::vector<FunctionRecord> functions (this is probably taken straight from
+/// 1. std::vector<FunctionRecord> functions (this is probably taken straight from
 /// InstrumentationProfile
-/// 3. DenseMap<size_t, SmallVector<unsigned, 0>> FilenameHash2RecordIndices
-/// 4. Vec<Pair<String, u64>> FuncHashMismatches
+/// 2. DenseMap<size_t, SmallVector<unsigned, 0>> FilenameHash2RecordIndices
+/// 3. Vec<Pair<String, u64>> FuncHashMismatches
 #[derive(Debug)]
 pub struct CoverageMapping<'a> {
     profile: Cow<'a, InstrumentationProfile>,
     object_files: &'a [PathBuf],
     allow_parsing_failures: bool,
-    version: u64,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -62,7 +62,13 @@ impl fmt::Display for SectionReadError {
 
 impl Error for SectionReadError {}
 
-pub fn read_object_file(object: &Path, version: u64) -> Result<CoverageMappingInfo> {
+/// Read coverage mappings using the format versions stored in the object.
+/// The profile version argument is retained for compatibility and ignored.
+pub fn read_object_file(object: &Path, _version: u64) -> Result<CoverageMappingInfo> {
+    read_mapping_info(object)
+}
+
+fn read_mapping_info(object: &Path) -> Result<CoverageMappingInfo> {
     // I believe vnode sections added by llvm are unnecessary
 
     let binary_data = ReadCache::new(BufReader::new(fs::File::open(object)?));
@@ -95,7 +101,7 @@ pub fn read_object_file(object: &Path, version: u64) -> Result<CoverageMappingIn
     let cov_map = object_file
         .section_by_name("__llvm_covmap")
         .or(object_file.section_by_name(".lcovmap"))
-        .map(|x| parse_coverage_mapping(object_file.endianness(), &x, version))
+        .map(|x| parse_coverage_mapping(object_file.endianness(), &x))
         .ok_or(SectionReadError::MissingSection(LlvmSection::CoverageMap))??;
 
     debug!("Parsed covmap section: {:?}", cov_map);
@@ -124,12 +130,9 @@ impl<'a> CoverageMapping<'a> {
         profile: &'a InstrumentationProfile,
         allow_parsing_failures: bool,
     ) -> Result<Self> {
-        let version = match profile.version() {
-            Some(v) => v,
-            None => bail!("Invalid profile instrumentation, no version number provided"),
-        };
-
-        let profile = if profile.has_duplicate_records() {
+        // Text profiles have no version and index symbols by structural hash.
+        // Normalization also indexes them by the name hash used in coverage maps.
+        let profile = if profile.version().is_none() || profile.has_duplicate_records() {
             Cow::Owned(profile.clone().normalize()?)
         } else {
             Cow::Borrowed(profile)
@@ -138,7 +141,6 @@ impl<'a> CoverageMapping<'a> {
             profile,
             object_files,
             allow_parsing_failures,
-            version,
         })
     }
 
@@ -165,7 +167,7 @@ impl<'a> CoverageMapping<'a> {
         P: FnMut(&[PathBuf]) -> bool,
     {
         let mut report = CoverageReport::default();
-        //let base_region_ids = info.get_simple_counters(self.profile);
+        let mut seen_functions = FxHashSet::default();
 
         for result in self.mapping_info_iter() {
             let info = result?;
@@ -190,6 +192,10 @@ impl<'a> CoverageMapping<'a> {
                     Some(paths) => &*paths,
                     None => continue,
                 };
+                if !seen_functions.insert(function_mapping_key(func, paths)) {
+                    continue;
+                }
+
                 let function_name = info
                     .prof_names
                     .get(&func.header.name_hash)
@@ -321,7 +327,7 @@ impl<'a> CoverageMapping<'a> {
     pub fn mapping_info_iter(&self) -> impl Iterator<Item = Result<CoverageMappingInfo>> + '_ {
         self.object_files
             .iter()
-            .map(move |object| (object, read_object_file(object, self.version)))
+            .map(|object| (object, read_mapping_info(object)))
             .skip_while(move |(object, result)| match result {
                 Err(ref e) if !self.allow_parsing_failures => {
                     error!("{} couldn't be interpreted: {}", object.display(), e);
@@ -333,10 +339,23 @@ impl<'a> CoverageMapping<'a> {
     }
 }
 
+/// A shared function can appear in objects with different filename tables.
+/// Combine its profile identity with just the source files mapped by its regions.
+fn function_mapping_key(func: &FunctionRecordV3, paths: &[PathBuf]) -> (u64, u64, u64) {
+    let mut filenames = DefaultHasher::new();
+    for group in func.regions.chunk_by(|a, b| a.file_id == b.file_id) {
+        paths[group[0].file_id].hash(&mut filenames);
+    }
+    (
+        func.header.name_hash,
+        func.header.fn_hash,
+        filenames.finish(),
+    )
+}
+
 fn parse_coverage_mapping<'data, R: ReadRef<'data>>(
     endian: Endianness,
     section: &Section<'data, '_, R>,
-    version: u64,
 ) -> Result<FxHashMap<u64, Vec<PathBuf>>, SectionReadError> {
     if let Ok(mut data) = section.data() {
         let mut result = FxHashMap::default();
@@ -348,15 +367,17 @@ fn parse_coverage_mapping<'data, R: ReadRef<'data>>(
             // Read the length of the affixed string that contains encoded coverage mapping data (now 0
             // as not in this header)
             debug_assert_eq!(endian.read_i32(data[8..12].try_into().unwrap()), 0);
-            let _format_version = endian.read_i32(data[12..16].try_into().unwrap());
+            let format_version =
+                endian.read_u32(data[12..16].try_into().expect("four version bytes"));
 
             let hash = md5::compute(&data[16..(filename_data_len as usize + 16)]);
             let hash = endian.read_u64(hash.0[..8].try_into().unwrap());
 
-            //let bytes = &data[16..(16 + filename_data_len as usize)];
             let bytes = &data[16..];
-            let (bytes, file_strings) = parse_path_list(bytes, version)
-                .map_err(|_: nom::Err<NomError<_>>| SectionReadError::InvalidPathList)?;
+            // Keep both encodings relative until get_files_from_id resolves the table.
+            let (bytes, file_strings) =
+                parse_path_list_impl(bytes, format_version.into(), false)
+                    .map_err(|_: nom::Err<NomError<_>>| SectionReadError::InvalidPathList)?;
             result.insert(hash, file_strings);
             let read_len = data_len - bytes.len();
             let padding = if !bytes.is_empty() && (read_len & 0x07) != 0 {
@@ -502,6 +523,8 @@ fn parse_mapping_regions<'a>(
     file_indices: &[u64],
     expressions: &mut Vec<Expression>,
 ) -> IResult<&'a [u8], Vec<CounterMappingRegion>> {
+    const GAP_REGION_BIT: u64 = 1 << 31;
+
     let mut mapping = vec![];
     for i in file_indices {
         let (data, regions_len) = parse_leb128(bytes)?;
@@ -574,8 +597,13 @@ fn parse_mapping_regions<'a>(
             let (data, delta_line) = parse_leb128(bytes)?;
             let (data, column_start) = parse_leb128(data)?;
             let (data, lines_len) = parse_leb128(data)?;
-            let (data, column_end) = parse_leb128(data)?;
+            let (data, mut column_end) = parse_leb128(data)?;
             bytes = data;
+
+            if column_end & GAP_REGION_BIT != 0 {
+                kind = RegionKind::Gap;
+                column_end &= !GAP_REGION_BIT;
+            }
 
             let (column_start, column_end) = if column_start == 0 && column_end == 0 {
                 (1usize, usize::MAX)
@@ -707,6 +735,152 @@ mod tests {
         compute_hash, InstrProfRecord, NamedInstrProfRecord,
     };
     use std::sync::Arc;
+
+    /// The object owns the filename encoding, independent of the profile used for counts.
+    #[test]
+    fn coverage_filenames_are_independent_of_profile_version() {
+        let object = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/cov/simple_project");
+        let expected = read_object_file(&object, 8).expect("valid coverage mapping");
+        for file in ["src/lib.rs", "src/unused.rs"] {
+            assert!(expected
+                .cov_map
+                .values()
+                .flatten()
+                .any(|p| p.ends_with(file)));
+        }
+        for version in [1, 2, 4] {
+            let info = read_object_file(&object, version).expect("valid coverage mapping");
+            assert_eq!(info.cov_map, expected.cov_map);
+        }
+    }
+
+    /// Copying individual records must preserve coverage without a duplicate to trigger merging.
+    #[test]
+    fn pushed_records_preserve_coverage() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/cov");
+        let objects = [dir.join("simple_project")];
+        let parsed = crate::parse(dir.join("simple_project.profraw")).expect("valid profile");
+        let mut built = InstrumentationProfile::new(
+            parsed.version(),
+            false,
+            parsed.is_ir_level_profile(),
+            false,
+        );
+        for record in parsed.records() {
+            built.push_record(record.clone());
+        }
+
+        let report = |profile: &InstrumentationProfile| {
+            CoverageMapping::new(&objects, profile, false)
+                .expect("valid profile")
+                .generate_report()
+                .expect("valid coverage mapping")
+        };
+        let expected = report(&parsed);
+        assert!(expected.files.values().any(|file| file.max_hits() > 0));
+        let actual = report(&built);
+        assert_eq!(actual.files.len(), expected.files.len());
+        for (path, file) in expected.files {
+            assert_eq!(actual.files[&path].hits, file.hits, "{}", path.display());
+        }
+    }
+
+    /// A text profile has no format version but still supplies counters for the object.
+    #[test]
+    fn coverage_uses_counters_from_text_profiles() {
+        let objects = [Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/cov/simple_project")];
+        let profile = crate::parse_bytes(
+            b"_RNvCsfLp1rpBGC7M_14simple_project15branch_test_one\n0xbb0488a626862285\n3\n5\n0\n0\n",
+        )
+        .expect("valid text profile");
+        let report = CoverageMapping::new(&objects, &profile, false)
+            .expect("text profile should support coverage")
+            .generate_report()
+            .expect("valid coverage mapping");
+        let (_, result) = report
+            .files
+            .iter()
+            .find(|(path, _)| path.ends_with("src/lib.rs"))
+            .expect("mapped library source");
+        assert_eq!(result.hits_for_line(4), Some(5));
+    }
+
+    /// An absolute source in the middle of a table never changes the compilation directory.
+    #[test]
+    fn relative_files_use_the_compilation_directory() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let external = root.join("library/core/src/fmt.rs");
+        let mut info = CoverageMappingInfo {
+            cov_map: FxHashMap::default(),
+            cov_fun: vec![],
+            prof_counts: None,
+            prof_data: None,
+            prof_names: FxHashMap::default(),
+        };
+        for dir in [PathBuf::from("."), PathBuf::from("work"), root.join("work")] {
+            info.cov_map.insert(
+                1,
+                vec![
+                    dir.clone(),
+                    "src/lib.rs".into(),
+                    external.clone(),
+                    "src/main.rs".into(),
+                ],
+            );
+            assert_eq!(
+                info.get_files_from_id(1),
+                [
+                    dir.clone(),
+                    dir.join("src/lib.rs"),
+                    external.clone(),
+                    dir.join("src/main.rs"),
+                ]
+            );
+        }
+    }
+
+    /// Clang marks the gap between an if condition and its body in the end column.
+    /// The body uses the same counter but remains a code region.
+    #[test]
+    fn gap_flag_is_removed_from_end_column() {
+        let bytes = [
+            2, // region count
+            5, 2, 13, 0, 0x8e, 0x80, 0x80, 0x80, 0x08, // gap 2:13..2:14
+            5, 0, 14, 2, 4, // code 2:14..4:4
+        ];
+        let (_, regions) =
+            parse_mapping_regions(&bytes, &[0], &mut vec![]).expect("valid mapping regions");
+        assert_eq!(regions[0].kind, RegionKind::Gap);
+        assert_eq!(regions[0].loc.column_end, 14);
+        assert_eq!(regions[1].kind, RegionKind::Code);
+        assert_eq!(regions[1].loc.column_end, 4);
+    }
+
+    /// Two binaries can assign different file IDs to a shared definition, while
+    /// identically named functions in different source files remain distinct.
+    #[test]
+    fn shared_function_identity_uses_resolved_source_paths() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/cov");
+        let profile = crate::parse(dir.join("simple_project.profraw")).expect("valid profile");
+        let mut info = read_object_file(
+            &dir.join("simple_project"),
+            profile.version().expect("fixture profile version"),
+        )
+        .expect("valid coverage mapping");
+        let mut func = info.cov_fun.pop().expect("fixture function");
+        let mut paths = info.get_files_from_id(func.header.filenames_ref);
+        let original = function_mapping_key(&func, &paths);
+
+        paths.insert(0, PathBuf::from("other.rs"));
+        func.header.filenames_ref = compute_hash("other file table");
+        for region in &mut func.regions {
+            region.file_id += 1;
+        }
+        assert_eq!(function_mapping_key(&func, &paths), original);
+
+        paths[func.regions[0].file_id] = PathBuf::from("different.rs");
+        assert_ne!(function_mapping_key(&func, &paths), original);
+    }
 
     /// Mapping counters belong to a structural version, not merely a function name.
     #[test]

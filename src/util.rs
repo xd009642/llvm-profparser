@@ -68,18 +68,26 @@ where
     }
 }
 
-/// Parses a list of paths - this is currently only used in parsing the sections in an instrumented
-/// object file, and due to CWD joining is different to the other string parsing implemented
+/// Parses a path list, resolving uncompressed filenames for version 5 and later.
 pub fn parse_path_list<'a, E>(input: &'a [u8], version: u64) -> IResult<&'a [u8], Vec<PathBuf>, E>
+where
+    E: ParseError<&'a [u8]> + ContextError<&'a [u8]>,
+{
+    parse_path_list_impl(input, version, version >= 5)
+}
+
+pub(crate) fn parse_path_list_impl<'a, E>(
+    input: &'a [u8],
+    version: u64,
+    resolve_uncompressed: bool,
+) -> IResult<&'a [u8], Vec<PathBuf>, E>
 where
     E: ParseError<&'a [u8]> + ContextError<&'a [u8]>,
 {
     let (input, list_length) = parse_leb128::<E>(input)?;
 
     if version < 3 {
-        // read_uncompressed
-        let (input, values) = parse_uncompressed_file_list(input, list_length, version)?;
-        Ok((input, values))
+        parse_uncompressed_file_list(input, list_length, resolve_uncompressed)
     } else {
         let (input, uncompressed_size) = parse_leb128::<E>(input)?;
         let (input, compressed_size) = parse_leb128::<E>(input)?;
@@ -88,8 +96,7 @@ where
         let uncompressed_size = uncompressed_size as usize;
 
         if compressed_size == 0 {
-            let (input, values) = parse_uncompressed_file_list::<E>(input, list_length, version)?;
-            Ok((input, values))
+            parse_uncompressed_file_list(input, list_length, resolve_uncompressed)
         } else {
             let mut decoder = ZlibDecoder::new(&input[..compressed_size]);
             let mut output = Vec::with_capacity(uncompressed_size);
@@ -116,13 +123,13 @@ where
 fn parse_uncompressed_file_list<'a, E>(
     mut input: &'a [u8],
     list_length: u64,
-    version: u64,
+    resolve: bool,
 ) -> IResult<&'a [u8], Vec<PathBuf>, E>
 where
     E: ParseError<&'a [u8]> + ContextError<&'a [u8]>,
 {
     let mut res = vec![];
-    if version < 5 {
+    if !resolve {
         for _ in 0..list_length {
             let (bytes, string) = read_string(input)?;
             res.push(PathBuf::from(string));

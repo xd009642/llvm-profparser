@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 use thiserror::Error;
 
+mod v0;
+
 #[derive(Clone, Debug, Default)]
 pub struct CoverageReport {
     pub files: BTreeMap<PathBuf, CoverageResult>,
@@ -16,7 +18,8 @@ pub struct CoverageResult {
     pub hits_by_function: BTreeMap<String, BTreeMap<SourceLocation, usize>>,
 }
 
-/// Strips crate-disambiguator hashes out of a v0-mangled name.
+/// Strips crate-disambiguator hashes from a v0-mangled name and updates
+/// backreferences to point to the same paths, types and constants.
 /// Turns
 /// `_RNvMs6_NtCs7JbMdGCVdSh_4core3numm8abs_diff`
 /// into
@@ -26,20 +29,7 @@ pub struct CoverageResult {
 /// coverage tests Cargo reuses some previously built object files from prior
 /// compilations.
 pub fn strip_crate_hashes(name: &str) -> String {
-    let mut result = String::with_capacity(name.len());
-    let mut chars = name.chars().peekable();
-    while let Some(c) = chars.next() {
-        result.push(c);
-        if c == 'C' && chars.peek() == Some(&'s') {
-            chars.next(); // consume the 's'
-            for c2 in chars.by_ref() {
-                if c2 == '_' {
-                    break;
-                }
-            }
-        }
-    }
-    result
+    v0::strip_hashes(name).unwrap_or_else(|| name.to_owned())
 }
 
 impl CoverageReport {
@@ -77,12 +67,30 @@ impl CoverageResult {
             .or_insert(count);
     }
 
-    /// For line coverage just finds first region that mentions this line
+    /// Take the largest count among regions starting on this line and the
+    /// innermost region continuing from the preceding line.
     pub fn hits_for_line(&self, line: usize) -> Option<usize> {
-        self.hits
-            .iter()
-            .find(|(k, _)| k.line_start <= line && k.line_end >= line)
-            .map(|(_, v)| *v)
+        let mut wrapped = None;
+        let mut starting = None;
+        let mut previous_start = None;
+        for (loc, &count) in &self.hits {
+            if loc.line_start > line {
+                break;
+            }
+            // SourceLocation sorts by start, then end. At a shared start the
+            // first region still covering this line is the innermost one.
+            let start = (loc.line_start, loc.column_start);
+            if loc.line_end < line || previous_start == Some(start) {
+                continue;
+            }
+            previous_start = Some(start);
+            if loc.line_start == line {
+                starting = starting.max(Some(count));
+            } else {
+                wrapped = Some(count);
+            }
+        }
+        wrapped.max(starting)
     }
 }
 
@@ -113,20 +121,18 @@ impl FromStr for PathRemapping {
     type Err = RemappingParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let paths: Vec<&str> = s.split(',').collect();
-
-        if paths.is_empty() {
-            Err(Self::Err::EmptyRemapping)
-        } else if paths.len() > 2 {
+        let (source, dest) = s.split_once(',').unwrap_or((s, ""));
+        if dest.contains(',') {
             Err(Self::Err::TooManyPaths)
-        } else if paths[0].is_empty() {
+        } else if source.is_empty() {
             Err(Self::Err::MissingSourcePath)
-        } else if paths[1].is_empty() {
+        } else if dest.is_empty() {
             Err(Self::Err::MissingDestinationPath)
         } else {
-            let source = PathBuf::from(paths[0]);
-            let dest = PathBuf::from(paths[1]);
-            Ok(Self { source, dest })
+            Ok(Self {
+                source: source.into(),
+                dest: dest.into(),
+            })
         }
     }
 }
@@ -134,6 +140,55 @@ impl FromStr for PathRemapping {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn region(start: (usize, usize), end: (usize, usize)) -> SourceLocation {
+        SourceLocation {
+            line_start: start.0,
+            column_start: start.1,
+            line_end: end.0,
+            column_end: end.1,
+        }
+    }
+
+    /// On a shared `} else {` line either branch may have the larger count.
+    #[test]
+    fn shared_line_uses_the_larger_branch_count() {
+        for (then_hits, else_hits) in [(0, 5), (5, 0), (2, 3)] {
+            let mut result = CoverageResult::default();
+            result.insert("f", region((1, 1), (3, 2)), then_hits);
+            result.insert("f", region((3, 3), (5, 2)), else_hits);
+
+            assert_eq!(result.hits_for_line(2), Some(then_hits));
+            assert_eq!(result.hits_for_line(3), Some(then_hits.max(else_hits)));
+            assert_eq!(result.hits_for_line(4), Some(else_hits));
+        }
+    }
+
+    /// The enclosing function's count must not override the branch active at line start.
+    #[test]
+    fn nested_branch_supplies_the_wrapped_count() {
+        let mut result = CoverageResult::default();
+        result.insert("f", region((1, 1), (7, 2)), 5);
+        result.insert("f", region((2, 10), (4, 4)), 2);
+        result.insert("f", region((4, 10), (6, 4)), 3);
+
+        assert_eq!(result.hits_for_line(3), Some(2));
+        assert_eq!(result.hits_for_line(4), Some(3));
+        assert_eq!(result.hits_for_line(7), Some(5));
+        assert_eq!(result.hits_for_line(8), None);
+    }
+
+    /// Regions sharing a start position enter the innermost region first.
+    #[test]
+    fn shorter_region_shadows_parent_with_same_start() {
+        let mut result = CoverageResult::default();
+        result.insert("f", region((1, 1), (5, 2)), 5);
+        result.insert("f", region((1, 1), (3, 2)), 0);
+
+        assert_eq!(result.hits_for_line(1), Some(0));
+        assert_eq!(result.hits_for_line(2), Some(0));
+        assert_eq!(result.hits_for_line(4), Some(5));
+    }
 
     #[test]
     fn strip_crate_hashes_normalizes_names_from_separate_compilations() {
@@ -143,6 +198,56 @@ mod tests {
         let name2 = "_RNvMs6_NtCs7JbMdGCVdSh_4core3numm8abs_diff";
 
         assert_eq!(strip_crate_hashes(name1), strip_crate_hashes(name2));
+    }
+
+    /// Two builds of demo::foo::<demo::num::Bar, demo::num::Baz> with different
+    /// -Cmetadata values. Only the reference to demo::num moves.
+    #[test]
+    fn backrefs_follow_their_targets_after_stripping() {
+        let a = "_RINvCsgCNy0ZEKvPt_4demo3fooNtNtB2_3num3BarNtBr_3BazEB2_";
+        let b = "_RINvCsIE1Peg3Knt_4demo3fooNtNtB2_3num3BarNtBq_3BazEB2_";
+        let expected = "_RINvC4demo3fooNtNtB2_3num3BarNtBe_3BazEB2_";
+        assert_eq!(strip_crate_hashes(a), expected);
+        assert_eq!(strip_crate_hashes(b), expected);
+
+        // A reference to demo::Baz instead of demo::num::Baz must stay distinct.
+        let other = "_RINvCsgCNy0ZEKvPt_4demo3fooNtNtB2_3num3BarNtB2_3BazEB2_";
+        assert_ne!(strip_crate_hashes(other), expected);
+    }
+
+    /// Only the final Bu_ refers to demo::num. Br_ and Cs are part of the function name.
+    #[test]
+    fn backref_markers_in_identifiers_are_literal() {
+        let name = "_RINvCsgCNy0ZEKvPt_4demo6Br_CsvNtNtB2_3num3BarNtBu_3BazEB2_";
+        assert_eq!(
+            strip_crate_hashes(name),
+            "_RINvC4demo6Br_CsvNtNtB2_3num3BarNtBh_3BazEB2_"
+        );
+    }
+
+    /// Shortening B18_ to BV_ moves the target of the later reference by one more byte.
+    #[test]
+    fn shorter_backref_shifts_later_targets() {
+        let name = "_RINvCs5ioTLfKCQhA_46example_crate_with_a_long_name_to_move_offsets3fooNtNtB2_3num3BarNtB18_3BazNtNtB2_6second4LeftNtB1x_5RightEB2_";
+        assert_eq!(
+            strip_crate_hashes(name),
+            "_RINvC46example_crate_with_a_long_name_to_move_offsets3fooNtNtB2_3num3BarNtBV_3BazNtNtB2_6second4LeftNtB1j_5RightEB2_"
+        );
+    }
+
+    /// A source on its own has the same missing destination as a trailing comma.
+    #[test]
+    fn invalid_path_remappings_report_the_missing_or_extra_path() {
+        use RemappingParseError::*;
+
+        for (input, error) in [
+            ("/old/path", MissingDestinationPath),
+            ("/old/path,", MissingDestinationPath),
+            (",/new/path", MissingSourcePath),
+            ("a,b,c", TooManyPaths),
+        ] {
+            assert_eq!(input.parse::<PathRemapping>(), Err(error), "{input:?}");
+        }
     }
 
     #[test]
@@ -157,10 +262,7 @@ mod tests {
             CoverageResult::default(),
         );
 
-        let remapping = PathRemapping {
-            source: PathBuf::from("/root/src"),
-            dest: PathBuf::from("/home/me/src"),
-        };
+        let remapping = "/root/src,/home/me/src".parse().expect("valid path pair");
 
         report.apply_remapping(&remapping);
 

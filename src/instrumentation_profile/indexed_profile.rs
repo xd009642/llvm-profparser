@@ -184,7 +184,7 @@ impl InstrProfReader for IndexedInstrProf {
 
         let table_start = input.len() - bytes.len();
         let (bytes, table) = HashTable::parse(
-            header.version,
+            header.version(),
             bytes,
             table_start,
             header.hash_offset as usize - table_start,
@@ -194,9 +194,6 @@ impl InstrProfReader for IndexedInstrProf {
         profile.reserve_records(table.0.len());
         profile.symtab.names.reserve(table.0.len());
         for ((hash, name_hash, name), v) in &table.0 {
-            profile
-                .symtab
-                .add_func_name_with_hash(name.clone(), *name_hash);
             let record = NamedInstrProfRecord {
                 name: Some(name.clone()),
                 name_hash: Some(*name_hash),
@@ -275,5 +272,93 @@ impl InstrProfReader for IndexedInstrProf {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn indexed_v7(flags: u64, records: &[u64]) -> Vec<u8> {
+        let mut bytes = b"\xfflprofi\x81".to_vec();
+        // Header with a placeholder table offset and an empty summary.
+        for word in [7 | flags, 0, 0, 0, 0, 0] {
+            bytes.extend(word.to_le_bytes());
+        }
+        let bucket = bytes.len() as u64;
+        bytes.extend(1u16.to_le_bytes());
+        for word in [
+            compute_hash("foo"),
+            3,
+            std::mem::size_of_val(records) as u64,
+        ] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend(b"foo");
+        for word in records {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.resize(bytes.len().next_multiple_of(8), 0);
+        let offset = bytes.len() as u64;
+        bytes[32..40].copy_from_slice(&offset.to_le_bytes());
+        for word in [1, 1, bucket] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// One name can have multiple counter layouts after merging different builds.
+    #[test]
+    fn indexed_records_sharing_a_name_keep_their_counters() {
+        // Each record ends with an empty eight-byte value profile.
+        let records = [1, 1, 5, 8, 2, 2, 7, 8, 8];
+        for flags in [0, VARIANT_MASK_IR_PROF] {
+            let profile = parse_bytes(&indexed_v7(flags, &records)).expect("valid indexed profile");
+            let versions: Vec<_> = profile
+                .records()
+                .iter()
+                .map(|r| (r.name.as_deref(), r.hash, r.counts()))
+                .collect();
+            assert_eq!(
+                versions,
+                [
+                    (Some("foo"), Some(1), &[5][..]),
+                    (Some("foo"), Some(2), &[7, 8][..])
+                ]
+            );
+        }
+    }
+
+    /// An indirect call target in the first record must not hide the next record.
+    #[test]
+    fn indexed_records_follow_value_profile_data() {
+        let records = [
+            1,
+            1,
+            5,
+            // 40 bytes, one value kind, one call site with one target.
+            (1 << 32) | 40,
+            1 << 32,
+            1,
+            compute_hash("bar"),
+            9,
+            2,
+            2,
+            7,
+            8,
+            8,
+        ];
+        let profile = parse_bytes(&indexed_v7(0, &records)).expect("valid value profile");
+        let second = profile
+            .find_record_by_hashes(compute_hash("foo"), 2)
+            .expect("second version of foo");
+        assert_eq!(second.counts(), &[7, 8]);
+    }
+
+    /// A truncated second record cannot borrow counters from the table that follows.
+    #[test]
+    fn indexed_records_stay_within_their_entry() {
+        let bytes = indexed_v7(0, &[1, 1, 5, 8, 2, 2, 7]);
+        assert!(parse_bytes(&bytes).is_err());
     }
 }

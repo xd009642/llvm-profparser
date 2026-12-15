@@ -19,32 +19,15 @@ pub struct CoverageMappingInfo {
 }
 
 impl CoverageMappingInfo {
-    /// Gets the files for a given ID converted to their absolute representation
+    /// Resolve relative filenames against the compilation directory at index zero.
+    /// Remapped builds can have a relative compilation directory.
     pub fn get_files_from_id(&self, id: u64) -> Vec<PathBuf> {
-        let mut paths = vec![];
-        if let Some(v) = self.cov_map.get(&id) {
-            let mut last_absolute = None;
-            for path in v.iter() {
-                if path.is_absolute() {
-                    // Currently all examples I've checked have the base path as first arg and any
-                    // paths not in that directory are an absolute path. Now thread/local.rs in the
-                    // rust std is given an absolute path that doesn't exist on the system (I guess
-                    // it's compiled elsewhere). And also due to not having remapping info paths
-                    // may not be present. Meaning we can't use existence as a requirement to see
-                    // if it's a directory or not. And I'd rather not do name based heuristics so
-                    // just taking the first absolute path as the folder path and hoping LLVM keeps
-                    // to that convention
-                    if last_absolute.is_none() {
-                        last_absolute = Some(path.clone());
-                    }
-                    paths.push(path.clone());
-                } else {
-                    let base = last_absolute.clone().unwrap_or_default();
-                    paths.push(base.join(path))
-                }
-            }
-        }
-        paths
+        let Some((dir, files)) = self.cov_map.get(&id).and_then(|paths| paths.split_first()) else {
+            return Vec::new();
+        };
+        std::iter::once(dir.clone())
+            .chain(files.iter().map(|file| dir.join(file)))
+            .collect()
     }
 }
 
