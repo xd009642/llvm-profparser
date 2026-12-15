@@ -78,7 +78,7 @@ fn skip_to_content(s: &[u8]) -> ParseResult<'_, ()> {
 
 fn parse_header_tags(s: &[u8]) -> ParseResult<'_, Vec<&[u8]>> {
     many0(delimited(
-        tag(b":"),
+        preceded(skip_to_content, tag(b":")),
         not_line_ending,
         alt((line_ending, eof)),
     ))(s)
@@ -337,6 +337,24 @@ mod tests {
         let (_, header) = TextInstrProf::parse_header(&header[..]).unwrap();
         assert!(header.is_ir_level);
         assert!(header.entry_first);
+    }
+
+    /// llvm-profdata can write a comment before each header tag.
+    #[test]
+    fn comments_between_header_tags() {
+        for separator in [
+            "",
+            "# Always instrument the function entry block\n",
+            "\r\n# Entry\r\n\n",
+        ] {
+            let input = format!(":ir\n{separator}:entry_first\nfoo\n1111\n1\n5\n");
+            let profile = crate::parse_bytes(input.as_bytes()).expect("valid text profile");
+            assert!(profile.is_ir_level_profile());
+            assert!(profile.is_entry_first());
+            assert_eq!(profile.records().len(), 1);
+            assert_eq!(profile.records()[0].name.as_deref(), Some("foo"));
+            assert_eq!(profile.records()[0].counts(), &[5]);
+        }
     }
 
     /// A final header tag sets the same flags with or without a line ending.

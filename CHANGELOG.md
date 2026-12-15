@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve the function hash when setting the context-sensitive flag.
 - Decode skipped coverage regions such as `#if 0` blocks as `RegionKind::Skipped`.
 - Decode object profile data records and return errors for truncated sections.
+- Accept comments between header tags in text profiles.
 
 ## [0.16.0]
 ### Fixed
