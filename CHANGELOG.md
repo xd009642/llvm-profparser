@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Decode skipped coverage regions such as `#if 0` blocks as `RegionKind::Skipped`.
 - Decode object profile data records and return errors for truncated sections.
 - Accept comments between header tags in text profiles.
+- Preserve coverage when remapped paths collide or the destination is inside the source.
 
 ## [0.16.0]
 ### Fixed
