@@ -2,7 +2,7 @@ use crate::coverage::reporting::*;
 use crate::coverage::*;
 use crate::instrumentation_profile::types::*;
 use crate::util::*;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use nom::error::Error as NomError;
 use object::{
     AddressSize, Architecture, Endian, Endianness, Object, ObjectSection, ObjectSymbol, ReadCache,
@@ -180,26 +180,18 @@ impl<'a> CoverageMapping<'a> {
 
         for result in self.mapping_info_iter() {
             let info = result?;
-            // Many functions share a filenames_ref, and in a large binary most
-            // functions come from dependencies the predicate rejects. Resolve and
-            // filter each path list once per object, and only then look up the
-            // counters, so a rejected function costs one hash lookup instead of a
-            // path-list allocation plus a profile-record search.
-            let mut accepted: FxHashMap<u64, Option<Vec<PathBuf>>> = FxHashMap::default();
+            // Many functions share a filename table. Filter each list once per
+            // object before looking up counters for any of its functions.
+            let mut accepted = FxHashMap::default();
             for func in &info.cov_fun {
-                let paths = accepted
-                    .entry(func.header.filenames_ref)
-                    .or_insert_with(|| {
-                        let paths = info.get_files_from_id(func.header.filenames_ref);
-                        if paths.is_empty() || !predicate(&paths) {
-                            None
-                        } else {
-                            Some(paths)
-                        }
-                    });
-                let paths = match paths {
-                    Some(paths) => &*paths,
-                    None => continue,
+                let id = func.header.filenames_ref;
+                let Some(paths) = *accepted.entry(id).or_insert_with(|| {
+                    info.cov_map
+                        .get(&id)
+                        .map(Vec::as_slice)
+                        .filter(|paths| !paths.is_empty() && predicate(paths))
+                }) else {
+                    continue;
                 };
                 if !seen_functions.insert(function_mapping_key(func, paths)) {
                     continue;
@@ -324,15 +316,13 @@ impl<'a> CoverageMapping<'a> {
     pub fn mapping_info_iter(&self) -> impl Iterator<Item = Result<CoverageMappingInfo>> + '_ {
         self.object_files
             .iter()
-            .map(|object| (object, read_mapping_info(object)))
-            .skip_while(move |(object, result)| match result {
-                Err(ref e) if !self.allow_parsing_failures => {
+            .filter_map(move |object| match read_mapping_info(object) {
+                Err(e) if self.allow_parsing_failures => {
                     error!("{} couldn't be interpreted: {}", object.display(), e);
-                    true
+                    None
                 }
-                _ => false,
+                result => Some(result.with_context(|| format!("reading {}", object.display()))),
             })
-            .map(|(_, result)| result)
     }
 }
 
@@ -373,43 +363,48 @@ fn parse_coverage_mapping<'data, R: ReadRef<'data>>(
     endian: Endianness,
     section: &Section<'data, '_, R>,
 ) -> Result<FxHashMap<u64, Vec<PathBuf>>, SectionReadError> {
-    if let Ok(mut data) = section.data() {
-        let mut result = FxHashMap::default();
-        while !data.is_empty() {
-            let data_len = data.len();
-            // Read the number of affixed function records (now just 0 as not in this header)
-            debug_assert_eq!(endian.read_i32(data[0..4].try_into().unwrap()), 0);
-            let filename_data_len = endian.read_i32(data[4..8].try_into().unwrap());
-            // Read the length of the affixed string that contains encoded coverage mapping data (now 0
-            // as not in this header)
-            debug_assert_eq!(endian.read_i32(data[8..12].try_into().unwrap()), 0);
-            let format_version =
-                endian.read_u32(data[12..16].try_into().expect("four version bytes"));
+    let data = section
+        .data()
+        .map_err(|_| SectionReadError::EmptySection(LlvmSection::CoverageMap))?;
+    parse_filename_tables(endian, data)
+}
 
-            let hash = md5::compute(&data[16..(filename_data_len as usize + 16)]);
-            let hash = endian.read_u64(hash.0[..8].try_into().unwrap());
+fn parse_filename_tables(
+    endian: Endianness,
+    mut data: &[u8],
+) -> Result<FxHashMap<u64, Vec<PathBuf>>, SectionReadError> {
+    let mut result = FxHashMap::default();
+    while !data.is_empty() {
+        let data_len = data.len();
+        // Read the number of affixed function records (now just 0 as not in this header)
+        debug_assert_eq!(endian.read_i32(data[0..4].try_into().unwrap()), 0);
+        let filename_data_len = endian.read_i32(data[4..8].try_into().unwrap());
+        // Read the length of the affixed string that contains encoded coverage mapping data (now 0
+        // as not in this header)
+        debug_assert_eq!(endian.read_i32(data[8..12].try_into().unwrap()), 0);
+        let format_version = endian.read_u32(data[12..16].try_into().expect("four version bytes"));
 
-            let bytes = &data[16..];
-            // Keep both encodings relative until get_files_from_id resolves the table.
-            let (bytes, file_strings) =
-                parse_path_list_impl(bytes, format_version.into(), false)
-                    .map_err(|_: nom::Err<NomError<_>>| SectionReadError::InvalidPathList)?;
-            result.insert(hash, file_strings);
-            let read_len = data_len - bytes.len();
-            let padding = if !bytes.is_empty() && (read_len & 0x07) != 0 {
-                8 - (read_len & 0x07)
-            } else {
-                0
-            };
-            if padding > bytes.len() {
-                break;
-            }
-            data = &bytes[padding..];
+        let hash = md5::compute(&data[16..(filename_data_len as usize + 16)]);
+        let hash = endian.read_u64(hash.0[..8].try_into().unwrap());
+
+        let bytes = &data[16..];
+        // Only encoded versions >= 5 have a compilation directory at index zero.
+        // Resolve now, while we still know the version of this particular table.
+        let (bytes, file_strings) = parse_path_list(bytes, format_version.into())
+            .map_err(|_: nom::Err<NomError<_>>| SectionReadError::InvalidPathList)?;
+        result.insert(hash, file_strings);
+        let read_len = data_len - bytes.len();
+        let padding = if !bytes.is_empty() && (read_len & 0x07) != 0 {
+            8 - (read_len & 0x07)
+        } else {
+            0
+        };
+        if padding > bytes.len() {
+            break;
         }
-        Ok(result)
-    } else {
-        Err(SectionReadError::EmptySection(LlvmSection::CoverageMap))
+        data = &bytes[padding..];
     }
+    Ok(result)
 }
 
 // Strictly speaking, parsing __llvm_covfun ought to depend on the version number
@@ -919,30 +914,59 @@ mod tests {
         assert_eq!(result.hits_for_line(4), Some(5));
     }
 
+    fn filename_table(version: u32, names: &[&str]) -> CoverageMappingInfo {
+        let mut payload = Vec::new();
+        for name in names {
+            leb128::write::unsigned(&mut payload, name.len() as u64).expect("write length");
+            payload.extend(name.as_bytes());
+        }
+        let mut table = vec![names.len() as u8];
+        leb128::write::unsigned(&mut table, payload.len() as u64).expect("write table length");
+        table.push(0); // uncompressed
+        table.extend(payload);
+        let mut section = Vec::new();
+        for field in [0, table.len() as u32, 0, version] {
+            section.extend(field.to_le_bytes());
+        }
+        section.extend(table);
+        CoverageMappingInfo {
+            cov_map: parse_filename_tables(Endianness::Little, &section).expect("valid map"),
+            cov_fun: vec![],
+            prof_counts: None,
+            prof_data: None,
+            prof_names: FxHashMap::default(),
+        }
+    }
+
+    /// Before encoded version 5 entry zero is itself a source file.
+    #[test]
+    fn legacy_filenames_keep_their_indices_and_paths() {
+        let info = filename_table(4, &["a.c", "src/b.c"]);
+        let id = *info.cov_map.keys().next().expect("filename table");
+        assert_eq!(
+            info.get_files_from_id(id),
+            [PathBuf::from("a.c"), PathBuf::from("src/b.c")]
+        );
+    }
+
     /// An absolute source in the middle of a table never changes the compilation directory.
     #[test]
     fn relative_files_use_the_compilation_directory() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let external = root.join("library/core/src/fmt.rs");
-        let mut info = CoverageMappingInfo {
-            cov_map: FxHashMap::default(),
-            cov_fun: vec![],
-            prof_counts: None,
-            prof_data: None,
-            prof_names: FxHashMap::default(),
-        };
         for dir in [PathBuf::from("."), PathBuf::from("work"), root.join("work")] {
-            info.cov_map.insert(
-                1,
-                vec![
-                    dir.clone(),
-                    "src/lib.rs".into(),
-                    external.clone(),
-                    "src/main.rs".into(),
+            let info = filename_table(
+                5,
+                &[
+                    dir.to_str().expect("fixture directory"),
+                    "src/lib.rs",
+                    external.to_str().expect("fixture path"),
+                    "src/main.rs",
                 ],
             );
+            let id = *info.cov_map.keys().next().expect("filename table");
             assert_eq!(
-                info.get_files_from_id(1),
+                info.get_files_from_id(id),
                 [
                     dir.clone(),
                     dir.join("src/lib.rs"),
@@ -950,6 +974,22 @@ mod tests {
                     dir.join("src/main.rs"),
                 ]
             );
+        }
+    }
+
+    /// Bad objects must follow the same error policy on either side of a valid one.
+    #[test]
+    fn object_errors_respect_the_policy_in_any_position() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/cov");
+        let good = dir.join("simple_project");
+        let bad = dir.join("simple_project.profraw");
+        let profile = crate::parse(&bad).expect("fixture profile");
+        for objects in [[bad.clone(), good.clone()], [good.clone(), bad.clone()]] {
+            let strict = CoverageMapping::new(&objects, &profile, false).expect("valid profile");
+            assert!(strict.generate_report().is_err());
+            let lenient = CoverageMapping::new(&objects, &profile, true).expect("valid profile");
+            let report = lenient.generate_report().expect("skip invalid objects");
+            assert!(report.files.values().any(|file| file.max_hits() > 0));
         }
     }
 
