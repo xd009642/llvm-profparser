@@ -6,6 +6,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Fixed
+- Preserve unnamed records when merging profiles in either input order.
+- Combine counts for matching function names and structural hashes even when a name hash is missing.
+- Validate text output in `profparser merge` before truncating the output file or writing to stdout.
+- Reject overflowing decimal values and invalid value-site counts in text profiles.
+- Return an error for truncated indexed profile hash tables and out-of-bounds hash table offsets.
+- Reject truncated coverage function records and references to undeclared counter expressions.
+- Preserve the exact destination path when remapping a single source file so `cov show` can open it.
+- Make `InstrProfValueData` hash consistently with equality when observation counts differ.
 - Keep legacy coverage filenames independent when the map has no compilation directory.
 - Follow absolute counter pointers in raw profiles before version 8.
 - Write merged LLVM text profiles to the requested output file or to stdout with `-o -`.
