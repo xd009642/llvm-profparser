@@ -3,6 +3,7 @@ use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
 use std::convert::TryInto;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use tracing::warn;
 
@@ -295,25 +296,29 @@ impl InstrumentationProfile {
         // Resolve the source's latest version by key since our indices can differ.
         for &index in other.record_name_lookup.values() {
             let record = &other.records[index];
-            if let (Some(name), Some(_)) = (&record.name, record.name_hash) {
+            if let Some(name) = &record.name {
                 let merged = self.record_key_lookup[&(name.clone(), record.hash)];
                 self.record_name_lookup.insert(name.clone(), merged);
             }
         }
     }
 
+    /// Match by name and structural hash. A name hash is only needed for symbol lookup.
+    /// Keep unresolved records separate because their counters cannot be matched by name.
     pub fn merge_record(&mut self, record: &NamedInstrProfRecord) {
-        if let Some(hash) = record.name_hash {
-            self.symtab.names.insert(hash, record.name_arc_unchecked());
-            if let Some(name) = record.name.as_ref() {
-                if let Some(index) = self.record_key_lookup.get(&(name.clone(), record.hash)) {
-                    self.records[*index].record.merge(&record.record);
-                    self.record_name_lookup.insert(name.clone(), *index);
-                    return;
-                }
+        if let Some(name) = &record.name {
+            if let Some(hash) = record.name_hash {
+                self.symtab.add_func_name_with_hash(name.clone(), hash);
             }
-            self.push_record_without_symtab(record.clone());
+            if let Some(index) = self.record_key_lookup.get(&(name.clone(), record.hash)) {
+                let existing = &mut self.records[*index];
+                existing.name_hash = existing.name_hash.or(record.name_hash);
+                existing.record.merge(&record.record);
+                self.record_name_lookup.insert(name.clone(), *index);
+                return;
+            }
         }
+        self.push_record_without_symtab(record.clone());
     }
 
     pub(crate) fn has_duplicate_records(&self) -> bool {
@@ -361,7 +366,7 @@ impl InstrumentationProfile {
         self.record_key_lookup.clear();
         self.records.reserve(records.len());
         for record in records {
-            if record.name_hash.is_some() {
+            if record.name.is_some() {
                 self.try_merge_record(&record)?;
             } else {
                 self.push_record(record);
@@ -421,10 +426,6 @@ impl NamedInstrProfRecord {
 
     pub fn hash_unchecked(&self) -> u64 {
         self.hash.unwrap_or_default()
-    }
-
-    pub(crate) fn name_arc_unchecked(&self) -> Arc<str> {
-        self.name.clone().unwrap_or_default()
     }
 
     pub fn name_unchecked(&self) -> String {
@@ -505,7 +506,8 @@ fn merge_site_records(dst: &mut InstrProfValueSiteRecord, src: &InstrProfValueSi
     });
 }
 
-#[derive(Clone, Debug, Default, Eq, Hash)]
+/// Equality, ordering and hashing use only `value` so observations can accumulate counts.
+#[derive(Clone, Debug, Default, Eq)]
 pub struct InstrProfValueData {
     pub value: u64,
     pub count: u64,
@@ -542,6 +544,12 @@ impl Ord for InstrProfValueData {
 impl PartialEq for InstrProfValueData {
     fn eq(&self, other: &Self) -> bool {
         self.value == other.value
+    }
+}
+
+impl Hash for InstrProfValueData {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.value.hash(state);
     }
 }
 
@@ -608,6 +616,33 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(8, 8), (16, 7)]
         );
+    }
+
+    /// Changing a count preserves the hash key of both the value and the enclosing record.
+    #[test]
+    fn value_profile_hash_ignores_observation_count() {
+        use std::collections::HashSet;
+        use std::hash::BuildHasher;
+
+        let first = InstrProfValueData { value: 1, count: 0 };
+        let second = InstrProfValueData { value: 1, count: 1 };
+        let mut records = HashSet::new();
+        let hasher = records.hasher();
+        assert_eq!(first, second);
+        assert_eq!(hasher.hash_one(&first), hasher.hash_one(&second));
+
+        let with_observation = |observation| {
+            let mut named = record(7, &[1]);
+            named.record.data = Some(Box::new(ValueProfDataRecord {
+                indirect_callsites: vec![vec![observation]],
+                ..Default::default()
+            }));
+            named
+        };
+        records.insert(with_observation(first));
+        let other = with_observation(second);
+        assert!(records.contains(&other));
+        assert!(!records.insert(other));
     }
 
     /// Site observations are keyed by value, independent of input ordering or cardinality.
@@ -829,6 +864,94 @@ mod tests {
         assert_eq!(profile.find_record_by_hash(hash), Some(&second));
         assert_eq!(profile.find_record_by_hashes(hash, 7), Some(&first));
         assert_eq!(profile.find_record_by_hashes(hash, 8), Some(&second));
+    }
+
+    /// An unresolved raw record keeps its counters regardless of which profile is merged first.
+    #[test]
+    fn merging_preserves_unnamed_records_in_either_order() {
+        use std::fs;
+        use std::io::Write;
+
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/profdata/llvm-15");
+        let named = dir.join("bar3-1.proftext");
+        let mut raw = fs::read(dir.join("basic.profraw")).expect("read raw profile");
+        // Split the name in the names section without changing the record's reference.
+        assert_eq!(&raw[146..150], b"main");
+        raw[147] = 1;
+        let unnamed = std::env::temp_dir().join(format!(
+            "llvm-profparser-unnamed-{}.profraw",
+            std::process::id()
+        ));
+        fs::File::create_new(&unnamed)
+            .expect("create raw profile")
+            .write_all(&raw)
+            .expect("write raw profile");
+        let first = crate::merge_profiles(&[&unnamed, &named]);
+        let last = crate::merge_profiles(&[&named, &unnamed]);
+        fs::remove_file(unnamed).expect("remove raw profile");
+
+        let mut direct = crate::parse(&named).expect("parse named profile");
+        direct.merge(&crate::parse_bytes(&raw).expect("parse unresolved record"));
+        for merged in [
+            first.expect("unnamed first"),
+            last.expect("unnamed last"),
+            direct,
+        ] {
+            assert_eq!(merged.records().len(), 2);
+            let bar = merged.find_record_by_name("bar").expect("named record");
+            assert_eq!(bar.counts(), &[1, 2, 3]);
+            let unresolved = merged
+                .records()
+                .iter()
+                .find(|r| r.name.is_none())
+                .expect("unnamed record");
+            assert_eq!(unresolved.counts(), &[1]);
+        }
+    }
+
+    /// The optional name hash indexes a function but does not determine its counter layout.
+    #[test]
+    fn merging_named_records_with_one_missing_name_hash() {
+        let hashed = record(7, &[2]);
+        let mut unhashed = record(7, &[3]);
+        unhashed.name_hash = None;
+        let expected = record(7, &[5]);
+        for (first, last) in [(&hashed, &unhashed), (&unhashed, &hashed)] {
+            let mut base = InstrumentationProfile::default();
+            base.push_record(first.clone());
+            let mut other = InstrumentationProfile::default();
+            other.push_record(last.clone());
+            let mut combined = base.clone();
+            combined.push_record(last.clone());
+            base.merge(&other);
+            for merged in [base, combined.normalize().expect("matching layouts")] {
+                assert_eq!(merged.records(), std::slice::from_ref(&expected));
+                assert_eq!(
+                    merged.find_record_by_hash(compute_hash("function")),
+                    Some(&expected)
+                );
+            }
+        }
+    }
+
+    /// The most recently updated layout stays current when a profile without name hashes
+    /// is merged again, even if that layout was inserted first.
+    #[test]
+    fn merging_without_name_hashes_preserves_the_latest_version() {
+        let mut source = InstrumentationProfile::default();
+        for mut contribution in [record(7, &[1]), record(8, &[2, 3]), record(7, &[4])] {
+            contribution.name_hash = None;
+            source.merge_record(&contribution);
+        }
+        let mut merged = InstrumentationProfile::default();
+        merged.merge(&source);
+        assert_eq!(merged.records().len(), 2);
+        let latest = merged
+            .find_record_by_name("function")
+            .expect("merged function");
+        assert_eq!(latest.hash, Some(7));
+        assert_eq!(latest.counts(), &[5]);
     }
 
     /// Normalization combines duplicate contributions independent of ordering.

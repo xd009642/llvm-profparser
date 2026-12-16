@@ -183,12 +183,11 @@ impl InstrProfReader for IndexedInstrProf {
         );
 
         let table_start = input.len() - bytes.len();
-        let (bytes, table) = HashTable::parse(
-            header.version(),
-            bytes,
-            table_start,
-            header.hash_offset as usize - table_start,
-        )?;
+        let bucket_start = usize::try_from(header.hash_offset)
+            .ok()
+            .and_then(|offset| offset.checked_sub(table_start))
+            .ok_or_else(|| Err::Error(VerboseError::from_error_kind(bytes, ErrorKind::Verify)))?;
+        let (bytes, table) = HashTable::parse(header.version(), bytes, bucket_start)?;
         debug!("Function hash table: {:?}", table);
         input = bytes;
         profile.reserve_records(table.0.len());
@@ -305,6 +304,29 @@ mod tests {
             bytes.extend(word.to_le_bytes());
         }
         bytes
+    }
+
+    /// This LLVM fixture ends at the last bucket offset. Once the magic identifies the
+    /// format, any shorter prefix is missing part of the indexed profile.
+    #[test]
+    fn truncated_indexed_profile_returns_an_error() {
+        let data = include_bytes!("../../tests/data/profdata/llvm-11/compat.v4.profdata");
+        let profile = parse_bytes(data).expect("complete LLVM v4 profile");
+        assert_eq!(profile.records().len(), 3);
+
+        for cut in 8..data.len() {
+            assert!(parse_bytes(&data[..cut]).is_err(), "accepted {} bytes", cut);
+        }
+    }
+
+    /// The absolute hash offset must follow the summary and point inside the file.
+    #[test]
+    fn indexed_hash_offset_must_be_in_bounds() {
+        let mut data = indexed_v7(0, &[1, 1, 5, 8]);
+        for offset in [0, 10_000, u64::MAX] {
+            data[32..40].copy_from_slice(&offset.to_le_bytes());
+            assert!(parse_bytes(&data).is_err(), "accepted offset {}", offset);
+        }
     }
 
     /// One name can have multiple counter layouts after merging different builds.

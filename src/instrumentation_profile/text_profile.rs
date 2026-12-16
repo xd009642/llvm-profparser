@@ -3,8 +3,8 @@ use crate::instrumentation_profile::{InstrProfReader, ParseResult};
 use nom::branch::alt;
 use nom::bytes::complete::{tag, take_while1};
 use nom::character::{
-    complete::{line_ending, not_line_ending, one_of},
-    is_digit, is_hex_digit,
+    complete::{line_ending, not_line_ending, one_of, u64 as decimal_u64},
+    is_hex_digit,
 };
 use nom::combinator::{eof, map_res};
 use nom::error::{ErrorKind, ParseError, VerboseError};
@@ -38,14 +38,6 @@ fn check_tag(data: &[u8], tag: &[u8]) -> bool {
     } else {
         false
     }
-}
-
-fn str_to_digit(bytes: &[u8]) -> u64 {
-    // As I'm only using this on lines nom identifies as just digits it won't fail
-    std::str::from_utf8(bytes)
-        .unwrap()
-        .parse()
-        .unwrap_or_default()
 }
 
 fn read_hexadecimal(input: &[u8]) -> ParseResult<'_, u64> {
@@ -88,12 +80,11 @@ fn read_line(s: &[u8]) -> ParseResult<'_, &[u8]> {
     tuple((take_while1(valid_name_char), line_ending))(s).map(|(b, (v, _))| (b, v))
 }
 
-fn read_decimal(s: &[u8]) -> ParseResult<'_, u64> {
-    tuple((take_while1(is_digit), alt((line_ending, eof))))(s).map(|(b, v)| (b, str_to_digit(v.0)))
-}
-
 fn read_digit(s: &[u8]) -> ParseResult<'_, u64> {
-    alt((read_decimal, read_hexadecimal))(s)
+    alt((
+        terminated(decimal_u64, alt((line_ending, eof))),
+        read_hexadecimal,
+    ))(s)
 }
 
 fn indirect_value_site(s: &[u8]) -> ParseResult<'_, (&str, u64)> {
@@ -102,13 +93,12 @@ fn indirect_value_site(s: &[u8]) -> ParseResult<'_, (&str, u64)> {
     let separator = line
         .rfind(':')
         .ok_or_else(|| Err::Error(VerboseError::from_error_kind(s, ErrorKind::Tag)))?;
-    let (rest, count) = take_while1(is_digit)(&s[separator + 1..])?;
-    Ok((rest, (&line[..separator], str_to_digit(count))))
+    let (rest, count) = decimal_u64(&s[separator + 1..])?;
+    Ok((rest, (&line[..separator], count)))
 }
 
 fn memop_value_site(s: &[u8]) -> ParseResult<'_, (u64, u64)> {
-    tuple((take_while1(is_digit), tag(":"), take_while1(is_digit)))(s)
-        .map(|(b, v)| (b, (str_to_digit(v.0), str_to_digit(v.2))))
+    separated_pair(decimal_u64, tag(":"), decimal_u64)(s)
 }
 
 fn read_value_profile_data<'a>(
@@ -140,13 +130,7 @@ fn read_value_profile_data<'a>(
                 }
             };
             let (bytes, _) = skip_to_content(bytes2)?;
-            let (bytes, n_sites) = match read_digit(bytes) {
-                Ok(s) => s,
-                Err(_) => {
-                    input = bytes;
-                    continue;
-                }
-            };
+            let (bytes, n_sites) = read_digit(bytes)?;
             input = bytes;
             for _j in 0..n_sites {
                 let (bytes, _) = skip_to_content(input)?;
@@ -459,6 +443,53 @@ mod tests {
             assert_eq!(record.name(), Some(name));
             assert_eq!(record.hash, Some(hash));
             assert_eq!(record.counts(), &[count]);
+        }
+    }
+
+    /// LLVM accepts the full u64 range for decimal hashes and counters and rejects overflow.
+    #[test]
+    fn decimal_hash_and_counter_limits() {
+        let max = u64::MAX;
+        let overflow = u128::from(max) + 1;
+        for ending in ["\n", ""] {
+            let text = format!("foo\n{max}\n1\n{max}{ending}");
+            let profile = crate::parse_bytes(text.as_bytes()).expect("maximum hash and counter");
+            let record = &profile.records()[0];
+            assert_eq!(record.hash, Some(max));
+            assert_eq!(record.counts(), &[max]);
+
+            let bad_counter = format!("foo\n10\n1\n{overflow}{ending}");
+            let bad_hash = format!("foo\n{overflow}\n1\n5{ending}");
+            assert!(crate::parse_bytes(bad_counter.as_bytes()).is_err());
+            assert!(crate::parse_bytes(bad_hash.as_bytes()).is_err());
+        }
+    }
+
+    /// Once a value kind has been read, its site count cannot start a new function.
+    #[test]
+    fn overflowing_site_count_is_not_a_function_name() {
+        let overflow = u128::from(u64::MAX) + 1;
+        for kind in [0, 1] {
+            let text = format!("foo\n10\n1\n5\n1\n{kind}\n{overflow}\n1\n1\n2\n");
+            assert!(crate::parse_bytes(text.as_bytes()).is_err());
+        }
+    }
+
+    /// Overflow in a value site must not turn a count or memory size into zero.
+    #[test]
+    fn decimal_value_site_overflow() {
+        let overflow = u128::from(u64::MAX) + 1;
+        for (kind, site) in [
+            (0, format!("target:{overflow}")),
+            (1, format!("8:{overflow}")),
+            (1, format!("{overflow}:5")),
+        ] {
+            let text = format!("foo\n10\n1\n5\n1\n{kind}\n1\n1\n{site}\n");
+            assert!(
+                crate::parse_bytes(text.as_bytes()).is_err(),
+                "accepted {:?}",
+                site
+            );
         }
     }
 

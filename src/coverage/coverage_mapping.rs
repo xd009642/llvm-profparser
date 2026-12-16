@@ -99,13 +99,18 @@ fn read_mapping_info(object: &Path) -> Result<CoverageMappingInfo> {
 
     debug!("Parsed prf_data section: {:?}", prof_data);
 
-    let cov_fun = object_file
+    let cov_fun_section = object_file
         .section_by_name("__llvm_covfun")
         .or(object_file.section_by_name(".lcovfun"))
-        .map(|x| parse_coverage_functions(object_file.endianness(), &x))
         .ok_or(SectionReadError::MissingSection(
             LlvmSection::CoverageFunctions,
-        ))??;
+        ))?;
+    let cov_fun = parse_coverage_functions(
+        object_file.endianness(),
+        cov_fun_section
+            .data()
+            .map_err(|_| SectionReadError::EmptySection(LlvmSection::CoverageFunctions))?,
+    )?;
 
     debug!("Parsed covfun section: {:?}", cov_fun);
 
@@ -413,89 +418,72 @@ fn parse_filename_tables(
 // But in practice there haven’t been any non-additive changes to the covfun format
 // in a long time, which is why you can get away with parsing them independently,
 // at least for now.
-fn parse_coverage_functions<'data, R: ReadRef<'data>>(
-    endian: Endianness,
-    section: &Section<'data, '_, R>,
-) -> Result<Vec<FunctionRecordV3>, SectionReadError> {
-    debug!("Parsing coverage functions");
-    if let Ok(original_data) = section.data() {
-        let mut bytes = original_data;
-        let mut res = vec![];
-        let section_len = bytes.len();
-        while !bytes.is_empty() {
-            let name_hash = endian.read_u64(bytes[0..8].try_into().unwrap());
-            let data_len = endian.read_u32(bytes[8..12].try_into().unwrap());
-            let fn_hash = endian.read_u64(bytes[12..20].try_into().unwrap());
-            let filenames_ref = endian.read_u64(bytes[20..28].try_into().unwrap());
-            let header = FunctionRecordHeader {
-                name_hash,
-                data_len,
-                fn_hash,
-                filenames_ref,
-            };
-            let _start_len = bytes[28..].len();
-            bytes = &bytes[28..];
+fn parse_coverage_functions(endian: Endianness, mut bytes: &[u8]) -> Result<Vec<FunctionRecordV3>> {
+    let mut functions = Vec::new();
+    while !bytes.is_empty() {
+        let (raw, data) = bytes
+            .split_first_chunk::<28>()
+            .context("truncated coverage function header")?;
+        let header = FunctionRecordHeader {
+            name_hash: endian.read_u64(raw[..8].try_into().expect("eight name hash bytes")),
+            data_len: endian.read_u32(raw[8..12].try_into().expect("four length bytes")),
+            fn_hash: endian.read_u64(raw[12..20].try_into().expect("eight function hash bytes")),
+            filenames_ref: endian
+                .read_u64(raw[20..].try_into().expect("eight filename hash bytes")),
+        };
+        let (payload, rest) = data
+            .split_at_checked(header.data_len as usize)
+            .context("truncated coverage function payload")?;
+        functions.push(
+            parse_function_mapping(header, payload).context("invalid coverage function mapping")?,
+        );
 
-            let (data, id_len) = parse_leb128::<NomError<_>>(bytes).unwrap();
-            bytes = data;
-            let mut filename_indices = vec![];
-            for _ in 0..id_len {
-                let (data, id) = parse_leb128::<NomError<_>>(bytes).unwrap(); // Issue
-                filename_indices.push(id);
-                bytes = data;
-            }
-
-            let (data, expr_len) = parse_leb128::<NomError<_>>(bytes).unwrap();
-            let expr_len = expr_len as usize;
-            bytes = data;
-            let mut exprs = vec![Expression::default(); expr_len];
-            for i in 0..expr_len {
-                let (data, lhs) = parse_leb128::<NomError<_>>(bytes).unwrap();
-                let (data, rhs) = parse_leb128::<NomError<_>>(data).unwrap();
-                let lhs = parse_counter(lhs, &mut exprs);
-                let rhs = parse_counter(rhs, &mut exprs);
-                exprs[i].lhs = lhs;
-                exprs[i].rhs = rhs;
-                bytes = data;
-            }
-
-            let (data, regions) =
-                parse_mapping_regions(bytes, &filename_indices, &mut exprs).unwrap();
-
-            res.push(FunctionRecordV3 {
-                header,
-                regions,
-                expressions: exprs,
-            });
-
-            // Todo set couners for expansion regions - counter of expansion region is the counter
-            // of the first region from the expanded file. This requires multiple passes to
-            // correctly propagate across all nested regions. N.B. I haven't seen any expansion
-            // regions in use so may not be an issue!
-
-            bytes = data;
-            let function_len = section_len - bytes.len(); // this should match header
-
-            let padding = if function_len < section_len && (function_len & 0x07) != 0 {
-                8 - (function_len & 0x07)
-            } else {
-                0
-            };
-
-            if padding > bytes.len() {
-                break;
-            }
-            // Now apply padding, and if hash is 0 move on as it's a dummy otherwise add to result
-            // And decide what end type will be
-            bytes = &bytes[padding..];
-        }
-        Ok(res)
-    } else {
-        error!("Can't read data for coverage function section");
-        Err(SectionReadError::EmptySection(
-            LlvmSection::CoverageFunctions,
-        ))
+        // Records start on eight-byte boundaries. The last record can omit padding.
+        let len = raw.len() + payload.len();
+        let padding = len.next_multiple_of(8) - len;
+        bytes = &rest[padding.min(rest.len())..];
     }
+    Ok(functions)
+}
+
+fn parse_function_mapping(
+    header: FunctionRecordHeader,
+    mut data: &[u8],
+) -> Result<FunctionRecordV3> {
+    use leb128::read::unsigned;
+
+    let file_count = unsigned(&mut data)?;
+    let mut filename_indices = Vec::new();
+    for _ in 0..file_count {
+        filename_indices.push(unsigned(&mut data)?);
+    }
+
+    // Check for at least one byte per operand before allocating the expression table.
+    let expr_count = usize::try_from(unsigned(&mut data)?)?;
+    anyhow::ensure!(
+        expr_count <= data.len() / 2,
+        "truncated coverage expressions"
+    );
+    let mut expressions = vec![Expression::default(); expr_count];
+    for i in 0..expr_count {
+        let lhs = parse_counter(unsigned(&mut data)?, &mut expressions)
+            .context("invalid left expression reference")?;
+        let rhs = parse_counter(unsigned(&mut data)?, &mut expressions)
+            .context("invalid right expression reference")?;
+        expressions[i].lhs = lhs;
+        expressions[i].rhs = rhs;
+    }
+
+    let (_, regions) = parse_mapping_regions(data, &filename_indices, &mut expressions)
+        .map_err(|_| anyhow::anyhow!("invalid coverage mapping regions"))?;
+
+    // TODO: Propagate counters from the first region of each expanded file to its
+    // expansion region. Nested expansions may require multiple passes.
+    Ok(FunctionRecordV3 {
+        header,
+        regions,
+        expressions,
+    })
 }
 
 /// Parses `__llvm_prf_names`: a sequence of length-prefixed, optionally zlib-compressed chunks
@@ -532,7 +520,7 @@ fn parse_profile_names<'data, R: ReadRef<'data>>(
 fn parse_mapping_regions<'a>(
     mut bytes: &'a [u8],
     file_indices: &[u64],
-    expressions: &mut Vec<Expression>,
+    expressions: &mut [Expression],
 ) -> IResult<&'a [u8], Vec<CounterMappingRegion>> {
     const GAP_REGION_BIT: u64 = 1 << 31;
 
@@ -549,7 +537,12 @@ fn parse_mapping_regions<'a>(
             let (data, raw_header) = parse_leb128(bytes)?;
             bytes = data;
             let mut expanded_file_id = 0;
-            let mut counter = parse_counter(raw_header, expressions);
+            let mut decode_counter = |value| {
+                parse_counter(value, expressions).ok_or_else(|| {
+                    nom::Err::Failure(NomError::new(data, nom::error::ErrorKind::Verify))
+                })
+            };
+            let mut counter = decode_counter(raw_header)?;
             if counter.is_zero() {
                 if raw_header & Counter::ENCODING_EXPANSION_REGION_BIT > 0 {
                     kind = RegionKind::Expansion;
@@ -570,8 +563,8 @@ fn parse_mapping_regions<'a>(
                             let (data, c1) = parse_leb128(bytes)?;
                             let (data, c2) = parse_leb128(data)?;
 
-                            counter = parse_counter(c1, expressions);
-                            false_count = parse_counter(c2, expressions);
+                            counter = decode_counter(c1)?;
+                            false_count = decode_counter(c2)?;
                             bytes = data;
                         }
                         Ok(RegionKind::MCDCBranch) => {
@@ -579,8 +572,8 @@ fn parse_mapping_regions<'a>(
                             let (data, c1) = parse_leb128(bytes)?;
                             let (data, c2) = parse_leb128(data)?;
 
-                            counter = parse_counter(c1, expressions);
-                            false_count = parse_counter(c2, expressions);
+                            counter = decode_counter(c1)?;
+                            false_count = decode_counter(c2)?;
 
                             let (data, id1) = parse_leb128(data)?;
                             let (data, tid1) = parse_leb128(data)?;
@@ -738,10 +731,9 @@ fn parse_profile_counters<'data, R: ReadRef<'data>>(
     }
 }
 
-/// The equivalent llvm function is `RawCoverageMappingReader::decodeCounter`. This makes it
-/// stateless as I don't want to be maintaining an expression vector and clearing it and
-/// repopulating for every function record.
-fn parse_counter(input: u64, exprs: &mut Vec<Expression>) -> Counter {
+/// LLVM encodes the operation on the reference, so a forward reference sets the
+/// kind of an expression whose operands may still be unread.
+fn parse_counter(input: u64, exprs: &mut [Expression]) -> Option<Counter> {
     let ty = (Counter::ENCODING_TAG_MASK & input) as u8;
     let id = input >> 2; // For zero we don't actually care about this but we'll still do it
     let kind = match ty {
@@ -753,21 +745,13 @@ fn parse_counter(input: u64, exprs: &mut Vec<Expression>) -> Counter {
             } else {
                 ExprKind::Add
             };
-            let id = id as usize;
-            if exprs.len() <= id {
-                debug!(
-                    "Not enough expressions resizing {}->{}",
-                    exprs.len(),
-                    id + 1
-                );
-                exprs.resize(id + 1, Expression::default());
-            }
-            exprs[id].set_kind(expr_kind);
+            let index = usize::try_from(id).ok()?;
+            exprs.get_mut(index)?.set_kind(expr_kind);
             CounterType::Expression(expr_kind)
         }
         _ => unreachable!(),
     };
-    Counter { kind, id }
+    Some(Counter { kind, id })
 }
 
 #[cfg(test)]
@@ -777,6 +761,52 @@ mod tests {
         compute_hash, InstrProfRecord, NamedInstrProfRecord,
     };
     use std::sync::Arc;
+
+    /// An empty section has no functions. Every nonempty record needs a full header and mapping.
+    #[test]
+    fn truncated_coverage_functions_return_errors() {
+        let parse = |bytes: &[u8]| parse_coverage_functions(Endianness::Little, bytes);
+        assert!(parse(&[]).expect("empty section").is_empty());
+        for len in 1..=28 {
+            assert!(parse(&[0; 28][..len]).is_err(), "accepted {} bytes", len);
+        }
+
+        // First mapping from tests/data/cov/simple_project, without its alignment padding.
+        let mapping = [1, 1, 0, 1, 1, 4, 1, 3, 2];
+        let mut record = vec![0; 28];
+        record[8] = mapping.len() as u8;
+        record.extend_from_slice(&mapping);
+        assert_eq!(parse(&record).expect("complete record").len(), 1);
+
+        // The declared payload must fit, and the decoder must stop at its boundary
+        // even when the rest of the section contains bytes that would complete it.
+        assert!(parse(&record[..record.len() - 1]).is_err());
+        for len in 1..mapping.len() {
+            record[8] = len as u8;
+            assert!(parse(&record).is_err(), "accepted {} mapping bytes", len);
+        }
+    }
+
+    /// Expression references may point forward, but must stay in the declared table.
+    #[test]
+    fn coverage_expression_references_must_be_declared() {
+        let parse = |mapping: &[u8]| {
+            let mut record = vec![0; 28];
+            record[8] = mapping.len() as u8;
+            record.extend_from_slice(mapping);
+            parse_coverage_functions(Endianness::Little, &record)
+        };
+        // Counter tag 3 is addition. Encoded counters 3 and 7 refer to expressions 0 and 1.
+        let valid = [
+            1, 1, 2, 7, 1, 1, 5, // two expressions, the first referring to the second
+            1, 3, 1, 16, 0, 33, // one code region referring to the first
+        ];
+        let functions = parse(&valid).expect("valid forward reference");
+        assert_eq!(functions[0].expressions[1].kind, ExprKind::Add);
+        assert!(parse(&[1, 1, 0, 1, 3, 1, 16, 0, 33]).is_err());
+        assert!(parse(&[1, 1, 1, 7, 1, 1, 3, 1, 16, 0, 33]).is_err());
+        assert!(parse(&[1, 1, 0, 1, 32, 1, 3, 1, 16, 0, 33]).is_err());
+    }
 
     /// Even when NumCounters fits, the rest of the record must be present.
     #[test]
@@ -977,19 +1007,36 @@ mod tests {
         }
     }
 
-    /// Bad objects must follow the same error policy on either side of a valid one.
+    /// Missing and malformed objects follow the same policy alone or alongside a valid object.
     #[test]
     fn object_errors_respect_the_policy_in_any_position() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/cov");
         let good = dir.join("simple_project");
-        let bad = dir.join("simple_project.profraw");
-        let profile = crate::parse(&bad).expect("fixture profile");
-        for objects in [[bad.clone(), good.clone()], [good.clone(), bad.clone()]] {
-            let strict = CoverageMapping::new(&objects, &profile, false).expect("valid profile");
-            assert!(strict.generate_report().is_err());
-            let lenient = CoverageMapping::new(&objects, &profile, true).expect("valid profile");
-            let report = lenient.generate_report().expect("skip invalid objects");
-            assert!(report.files.values().any(|file| file.max_hits() > 0));
+        let profile_path = dir.join("simple_project.profraw");
+        let profile = crate::parse(&profile_path).expect("fixture profile");
+        let report = |objects: &[PathBuf], allow_parsing_failures| {
+            CoverageMapping::new(objects, &profile, allow_parsing_failures)
+                .expect("valid profile")
+                .generate_report()
+        };
+        let expected = report(std::slice::from_ref(&good), false).expect("valid object");
+        assert!(expected.files.values().any(|file| file.max_hits() > 0));
+
+        for bad in [dir.join("missing-object"), profile_path] {
+            let alone = std::slice::from_ref(&bad);
+            assert!(report(alone, false).is_err(), "accepted {:?}", bad);
+            let empty = report(alone, true).expect("skip the only object");
+            assert!(empty.files.is_empty());
+
+            for objects in [[bad.clone(), good.clone()], [good.clone(), bad]] {
+                assert!(report(&objects, false).is_err(), "accepted {:?}", objects);
+                let actual = report(&objects, true).expect("skip invalid object");
+                assert_eq!(actual.files.len(), expected.files.len());
+                for (path, file) in &expected.files {
+                    assert_eq!(actual.files[path].hits, file.hits);
+                    assert_eq!(actual.files[path].hits_by_function, file.hits_by_function);
+                }
+            }
         }
     }
 
@@ -1008,8 +1055,13 @@ mod tests {
                 &[5, 1, 5, 0, 13], // true arm at 3:5..3:13
             ]
             .concat();
-            let (_, regions) =
-                parse_mapping_regions(&bytes, &[0], &mut vec![]).expect("valid mapping regions");
+            // The false branch refers to expression 0, the condition count minus true hits.
+            let mut expressions = [Expression::new(
+                Counter::instrumentation(0),
+                Counter::instrumentation(1),
+            )];
+            let (_, regions) = parse_mapping_regions(&bytes, &[0], &mut expressions)
+                .expect("valid mapping regions");
             let mut report = CoverageReport::default();
             for (region, count) in regions.iter().zip([10, 3, 3]) {
                 report.insert_region(&paths, "main", region, count);
@@ -1031,7 +1083,7 @@ mod tests {
             16, 1, 1, 3, 7, // #if 0 through #endif at 2:1..5:7
         ];
         let (_, regions) =
-            parse_mapping_regions(&bytes, &[0], &mut vec![]).expect("valid mapping regions");
+            parse_mapping_regions(&bytes, &[0], &mut []).expect("valid mapping regions");
         assert_eq!(regions[0].kind, RegionKind::Code);
         assert_eq!(regions[0].count, Counter::instrumentation(0));
         assert_eq!(regions[1].kind, RegionKind::Skipped);
@@ -1048,7 +1100,7 @@ mod tests {
             5, 0, 14, 2, 4, // code 2:14..4:4
         ];
         let (_, regions) =
-            parse_mapping_regions(&bytes, &[0], &mut vec![]).expect("valid mapping regions");
+            parse_mapping_regions(&bytes, &[0], &mut []).expect("valid mapping regions");
         assert_eq!(regions[0].kind, RegionKind::Gap);
         assert_eq!(regions[0].loc.column_end, 14);
         assert_eq!(regions[1].kind, RegionKind::Code);

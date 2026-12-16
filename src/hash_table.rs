@@ -77,29 +77,26 @@ impl HashTable {
         Self(IndexMap::with_capacity(capacity))
     }
 
-    /// buckets is the data the hash table buckets start at - the start of the `HashTable` in memory.
-    /// hash. offset shows the offset from the base address to the start of the `HashTable` as this
-    /// will be used to correct any offsets
-    pub(crate) fn parse<'a>(
-        version: u64,
-        input: &'a [u8],
-        _offset: usize,
-        bucket_start: usize,
-    ) -> ParseResult<'a, Self> {
-        let (bytes, num_buckets) = le_u64(&input[bucket_start..])?;
+    /// The record payload precedes the bucket index, whose offset is relative to `input`.
+    pub(crate) fn parse(version: u64, input: &[u8], bucket_start: usize) -> ParseResult<'_, Self> {
+        let (index, mut payload) = take(bucket_start)(input)?;
+        let (bytes, num_buckets) = map_res(le_u64, usize::try_from)(index)?;
         debug!("Number of hashtable buckets: {}", num_buckets);
-        let (_bytes, mut num_entries) = le_u64(bytes)?;
+        // Each entry needs at least a name hash and two length fields.
+        let max_entries = payload.len() / (3 * size_of::<u64>());
+        let (bytes, mut num_entries) = verify(le_u64, |n: &u64| *n <= max_entries as u64)(bytes)?;
         debug!("Number of entries: {}", num_entries);
+        // A sequential scan does not use the offsets, but the full index must be present.
+        take(num_buckets.saturating_mul(size_of::<u64>()))(bytes)?;
 
-        let mut payload = input;
         let mut result = Self::with_capacity(num_entries as usize);
-        //TODO is this change right?
         while num_entries > 0 {
             let (bytes, entries) = result.parse_bucket(version, payload, num_entries)?;
             payload = bytes;
             num_entries = entries;
         }
-        Ok((payload, result))
+        let consumed = bucket_start - payload.len();
+        Ok((&input[consumed..], result))
     }
 
     fn parse_bucket<'a>(
@@ -108,7 +105,8 @@ impl HashTable {
         input: &'a [u8],
         mut num_entries: u64,
     ) -> ParseResult<'a, u64> {
-        let (bytes, num_items_in_bucket) = le_u16(input)?;
+        let (bytes, num_items_in_bucket) =
+            verify(le_u16, |items: &u16| u64::from(*items) <= num_entries)(input)?;
         debug!(
             "Number of items in bucket: {}, input remaining: {}",
             num_items_in_bucket,
@@ -137,7 +135,6 @@ impl HashTable {
                 self.0.insert((hash, name_hash, name.clone()), value);
                 records = rest;
             }
-            assert!(num_entries > 0);
             num_entries -= 1;
 
             remaining = bytes;

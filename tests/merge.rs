@@ -2,6 +2,7 @@
 
 use assert_cmd::cargo::cargo_bin;
 use llvm_profparser::{compute_hash, parse_bytes};
+use std::path::Path;
 use std::{fs, process::Command};
 
 /// Weighted input must reach the requested file both alone and with ordinary inputs.
@@ -68,6 +69,46 @@ fn stdout_preserves_value_sites_and_instrumentation() {
                 .any(|item| item.value == *value && item.count == count));
         }
     }
+}
+
+/// An unnamed record after a valid function must fail before any text is published.
+#[test]
+fn unrepresentable_merge_preserves_output() {
+    let dir = std::env::temp_dir().join(format!("profparser-output-{}", std::process::id()));
+    fs::create_dir(&dir).expect("create test directory");
+    let unnamed = dir.join("unnamed.profraw");
+    let dest = dir.join("merged.proftext");
+    let original = b"original\n3\n1\n99\n";
+    fs::write(&dest, original).expect("write existing profile");
+    let mut raw = fs::read("tests/data/profdata/llvm-15/basic.profraw").expect("read raw profile");
+    // Split the name so the raw record no longer resolves to main.
+    assert_eq!(&raw[146..150], b"main");
+    raw[147] = 1;
+    fs::write(&unnamed, raw).expect("write unnamed profile");
+
+    let merge = |output: &Path| {
+        Command::new(cargo_bin!("profparser"))
+            .args([
+                "merge",
+                "-i",
+                "tests/data/profdata/llvm-15/bar3-1.proftext",
+                "-i",
+            ])
+            .arg(&unnamed)
+            .arg("-o")
+            .arg(output)
+            .output()
+            .expect("run merge")
+    };
+    let file = merge(&dest);
+    let stdout = merge(Path::new("-"));
+    let saved = fs::read(&dest).expect("read existing profile");
+    fs::remove_dir_all(&dir).expect("remove test directory");
+
+    assert!(!file.status.success());
+    assert!(!stdout.status.success());
+    assert_eq!(saved, original);
+    assert!(stdout.stdout.is_empty());
 }
 
 /// Failure to open the destination cannot be reported as a successful merge.

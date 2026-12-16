@@ -379,6 +379,8 @@ impl MergeCommand {
 
     fn run(&self) -> Result<()> {
         let profile = self.merge()?;
+        // Validate before truncating a file or emitting a partial profile on stdout.
+        validate_text_profile(&profile)?;
         if self.output == Path::new("-") {
             write_text_profile(&profile, io::stdout().lock())
         } else {
@@ -388,6 +390,24 @@ impl MergeCommand {
                 .with_context(|| format!("writing {}", self.output.display()))
         }
     }
+}
+
+fn validate_text_profile(profile: &InstrumentationProfile) -> Result<()> {
+    for function in profile.records() {
+        function
+            .name()
+            .context("cannot write an unnamed function")?;
+        function.hash.context("missing function hash")?;
+        if let Some(data) = &function.record.data {
+            for target in data.indirect_callsites.iter().flatten() {
+                ensure!(
+                    target.value == 0 || profile.symtab.contains(target.value),
+                    "unknown indirect call target"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn write_text_profile(profile: &InstrumentationProfile, output: impl Write) -> Result<()> {
@@ -401,10 +421,8 @@ fn write_text_profile(profile: &InstrumentationProfile, output: impl Write) -> R
         writeln!(out, ":entry_first")?;
     }
     for function in profile.records() {
-        let name = function
-            .name()
-            .context("cannot write an unnamed function")?;
-        let hash = function.hash.context("missing function hash")?;
+        let name = function.name().expect("validated function name");
+        let hash = function.hash.expect("validated function hash");
         writeln!(out, "{name}\n{hash}\n{}", function.counts().len())?;
         for count in function.counts() {
             writeln!(out, "{count}")?;
@@ -444,7 +462,7 @@ fn write_value_sites(
                         let target = if value == 0 {
                             "** External Symbol **"
                         } else {
-                            symbols.get(value).context("unknown indirect call target")?
+                            symbols.get(value).expect("validated indirect call target")
                         };
                         writeln!(out, "{target}:{count}")?;
                     }
