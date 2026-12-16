@@ -354,29 +354,26 @@ where
             input = bytes;
 
             let mut counters = Vec::with_capacity(data_section.len());
-            let mut remaining = counter_section;
             for (data, data_offset) in &data_section {
-                // Since v8, CounterPtr is relative to this record, while CountersDelta
-                // is relative to the first. Both can encode negative displacements.
-                // Each range is independent of the previous record's counter position.
-                let bytes = if version_num >= 8 {
-                    let delta = header.counters_delta.wrapping_sub(*data_offset as u64);
-                    let offset = data.counter_ptr.into().wrapping_sub(delta);
-                    trace!("Reading raw counts at offset {}", offset);
-                    if offset > counter_section.len() as u64 {
-                        return Err(Err::Failure(VerboseError::from_error_kind(
-                            counter_section,
-                            ErrorKind::Satisfy,
-                        )));
-                    }
-                    &counter_section[offset as usize..]
+                // Before v8 both pointers are absolute. Since v8 CounterPtr is
+                // relative to this record and CountersDelta to the first one.
+                let delta = if version_num >= 8 {
+                    header.counters_delta.wrapping_sub(*data_offset as u64)
                 } else {
-                    remaining
+                    header.counters_delta
                 };
-                let (rest, record) = Self::read_raw_counts(&header, data, bytes)?;
+                let offset = data.counter_ptr.into().wrapping_sub(delta);
+                trace!("Reading raw counts at offset {}", offset);
+                if offset > counter_section.len() as u64 {
+                    return Err(Err::Failure(VerboseError::from_error_kind(
+                        counter_section,
+                        ErrorKind::Satisfy,
+                    )));
+                }
+                let (_, record) =
+                    Self::read_raw_counts(&header, data, &counter_section[offset as usize..])?;
                 debug!("Read counter record {:?}", record);
                 counters.push(record);
-                remaining = rest;
             }
 
             // compiler-rt writes the body as: data, PaddingBytesBeforeCounters, counters,
@@ -770,6 +767,35 @@ mod tests {
             assert_eq!(records[1].counts(), &[20]);
             assert_eq!(profile.symtab.get(compute_hash("bar")), Some("bar"));
         }
+    }
+
+    /// In v7 the two absolute counter pointers can select disjoint ranges out of order.
+    #[test]
+    fn raw_v7_counters_follow_absolute_pointers() {
+        let mut bytes = Vec::new();
+        for word in [u64::MAGIC, 7, 0, 2, 0, 3, 0, 5, 0x1000, 0, 1] {
+            bytes.extend(word.to_le_bytes());
+        }
+        for (name, ptr, len) in [("a", 0x1008, 2u32), ("b", 0x1000, 1)] {
+            for word in [compute_hash(name), 7, ptr, 0, 0] {
+                bytes.extend(word.to_le_bytes());
+            }
+            bytes.extend(len.to_le_bytes());
+            bytes.extend([0; 4]);
+        }
+        for count in [23u64, 2, 5] {
+            bytes.extend(count.to_le_bytes());
+        }
+        bytes.extend(b"\x03\x00a\x01b\0\0\0");
+        let profile = crate::parse_bytes(&bytes).expect("valid raw profile");
+        assert_eq!(
+            profile.find_record_by_name("a").expect("record a").counts(),
+            &[2, 5]
+        );
+        assert_eq!(
+            profile.find_record_by_name("b").expect("record b").counts(),
+            &[23]
+        );
     }
 
     /// NameRef has the same value on both targets even though the raw profile

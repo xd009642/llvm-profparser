@@ -74,17 +74,7 @@ pub fn parse_path_list<'a, E>(input: &'a [u8], version: u64) -> IResult<&'a [u8]
 where
     E: ParseError<&'a [u8]> + ContextError<&'a [u8]>,
 {
-    parse_path_list_impl(input, version, version >= 5)
-}
-
-pub(crate) fn parse_path_list_impl<'a, E>(
-    input: &'a [u8],
-    version: u64,
-    resolve: bool,
-) -> IResult<&'a [u8], Vec<PathBuf>, E>
-where
-    E: ParseError<&'a [u8]> + ContextError<&'a [u8]>,
-{
+    let resolve = version >= 5;
     let (input, list_length) = parse_leb128::<E>(input)?;
 
     if version < 3 {
@@ -182,16 +172,12 @@ mod tests {
                 bytes.push(0xff); // next section
                 let raw = [PathBuf::from(dir), PathBuf::from("src/a.rs")];
                 let resolved = [PathBuf::from(dir), Path::new(dir).join("src/a.rs")];
-                for (version, expected) in [(4, &raw), (5, &resolved), (6, &resolved)] {
+                for (version, expected) in [(3, &raw), (4, &raw), (5, &resolved), (6, &resolved)] {
                     let (rest, paths) =
                         parse_path_list::<()>(&bytes, version).expect("valid path list");
                     assert_eq!(rest, &[0xff]);
                     assert_eq!(paths, *expected);
                 }
-
-                // Object readers defer resolution to CoverageMappingInfo::get_files_from_id.
-                let (_, paths) = parse_path_list_impl::<()>(&bytes, 6, false).expect("raw paths");
-                assert_eq!(paths, raw);
             }
         }
     }

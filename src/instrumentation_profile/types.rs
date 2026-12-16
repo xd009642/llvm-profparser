@@ -266,8 +266,24 @@ impl InstrumentationProfile {
         self.merge_metadata(other);
         for func in &other.records {
             self.merge_record(func);
+            self.merge_target_names(func, &other.symtab);
         }
         self.restore_latest_versions(other);
+    }
+
+    // merge_record indexes function names, but indirect calls may also name
+    // targets that have no instrumentation record in either profile.
+    fn merge_target_names(&mut self, record: &NamedInstrProfRecord, symbols: &Symtab) {
+        if let Some(data) = &record.record.data {
+            for target in data.indirect_callsites.iter().flatten() {
+                if let Some(name) = symbols.names.get(&target.value) {
+                    self.symtab
+                        .names
+                        .entry(target.value)
+                        .or_insert_with(|| name.clone());
+                }
+            }
+        }
     }
 
     fn restore_latest_versions(&mut self, other: &Self) {
@@ -313,6 +329,7 @@ impl InstrumentationProfile {
         self.merge_metadata(other);
         for record in &other.records {
             self.try_merge_record(record)?;
+            self.merge_target_names(record, &other.symtab);
         }
         self.restore_latest_versions(other);
         Ok(())

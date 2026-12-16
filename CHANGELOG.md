@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Fixed
+- Keep legacy coverage filenames independent when the map has no compilation directory.
+- Follow absolute counter pointers in raw profiles before version 8.
+- Write merged LLVM text profiles to the requested output file or to stdout with `-o -`.
+- Handle object parse errors consistently regardless of input order.
 - Duplicate function record objects causing lost coverage 
 - Counter section not in data record order caused incorrect parsing 
 - Fix gap regions being incorrectly decoded as code regions with invalid end columns. 

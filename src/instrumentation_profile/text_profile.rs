@@ -6,7 +6,7 @@ use nom::character::{
     complete::{line_ending, not_line_ending, one_of},
     is_digit, is_hex_digit,
 };
-use nom::combinator::eof;
+use nom::combinator::{eof, map_res};
 use nom::error::{ErrorKind, ParseError, VerboseError};
 use nom::multi::*;
 use nom::sequence::*;
@@ -19,7 +19,7 @@ const FE_TAG: &[u8] = b"fe";
 const CSIR_TAG: &[u8] = b"csir";
 const ENTRY_TAG: &[u8] = b"entry_first";
 const NOT_ENTRY_TAG: &[u8] = b"not_entry_first";
-const EXTERNAL_SYMBOL: &[u8] = b"** External Symbol **";
+const EXTERNAL_SYMBOL: &str = "** External Symbol **";
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct TextInstrProf;
@@ -96,12 +96,11 @@ fn read_digit(s: &[u8]) -> ParseResult<'_, u64> {
     alt((read_decimal, read_hexadecimal))(s)
 }
 
-fn indirect_value_site(s: &[u8]) -> ParseResult<'_, (&[u8], u64)> {
+fn indirect_value_site(s: &[u8]) -> ParseResult<'_, (&str, u64)> {
     // Internal-linkage targets can include a filename prefix such as "bar.cc:bar".
-    let (_, line) = not_line_ending(s)?;
+    let (_, line) = map_res(not_line_ending, std::str::from_utf8)(s)?;
     let separator = line
-        .iter()
-        .rposition(|&b| b == b':')
+        .rfind(':')
         .ok_or_else(|| Err::Error(VerboseError::from_error_kind(s, ErrorKind::Tag)))?;
     let (rest, count) = take_while1(is_digit)(&s[separator + 1..])?;
     Ok((rest, (&line[..separator], str_to_digit(count))))
@@ -112,7 +111,10 @@ fn memop_value_site(s: &[u8]) -> ParseResult<'_, (u64, u64)> {
         .map(|(b, v)| (b, (str_to_digit(v.0), str_to_digit(v.2))))
 }
 
-fn read_value_profile_data(mut input: &[u8]) -> ParseResult<'_, Option<Box<ValueProfDataRecord>>> {
+fn read_value_profile_data<'a>(
+    mut input: &'a [u8],
+    symtab: &mut Symtab,
+) -> ParseResult<'a, Option<Box<ValueProfDataRecord>>> {
     if let Ok((bytes, n_kinds)) = read_digit(input) {
         let mut record = Box::<ValueProfDataRecord>::default();
         // We have value profiling data!
@@ -159,7 +161,11 @@ fn read_value_profile_data(mut input: &[u8]) -> ParseResult<'_, Option<Box<Value
                             let value = if sym == EXTERNAL_SYMBOL {
                                 0
                             } else {
-                                compute_hash(sym)
+                                // A target may have no record of its own. Retain its
+                                // spelling so a merged text profile can name it again.
+                                let hash = compute_hash(sym);
+                                symtab.names.entry(hash).or_insert_with(|| Arc::from(sym));
+                                hash
                             };
                             site_records.push(InstrProfValueData { value, count });
                             bytes
@@ -224,7 +230,7 @@ impl InstrProfReader for TextInstrProf {
                     }
                 }
             }
-            let (bytes, data) = read_value_profile_data(input)?;
+            let (bytes, data) = read_value_profile_data(input, &mut result.symtab)?;
             let record = InstrProfRecord {
                 counts: counters,
                 data,

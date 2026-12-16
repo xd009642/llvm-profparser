@@ -1,4 +1,4 @@
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use clap::Parser;
 use llvm_profparser::instrumentation_profile::summary::*;
 use llvm_profparser::instrumentation_profile::types::*;
@@ -6,7 +6,9 @@ use llvm_profparser::*;
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
 use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::{Layer, Registry};
 
@@ -86,7 +88,7 @@ pub struct MergeCommand {
     /// Input files to merge
     #[structopt(name = "<filename...>", long = "input", short = 'i')]
     input: Vec<PathBuf>,
-    /// Output file
+    /// LLVM text profile output file, or - for stdout
     #[structopt(long = "output", short = 'o')]
     output: PathBuf,
     /// List of weights and filenames in `<weight>,<filename>` format
@@ -377,10 +379,81 @@ impl MergeCommand {
 
     fn run(&self) -> Result<()> {
         let profile = self.merge()?;
-        // Now to write it out?
-        println!("{:#?}", profile);
-        Ok(())
+        if self.output == Path::new("-") {
+            write_text_profile(&profile, io::stdout().lock())
+        } else {
+            let file = File::create(&self.output)
+                .with_context(|| format!("creating {}", self.output.display()))?;
+            write_text_profile(&profile, file)
+                .with_context(|| format!("writing {}", self.output.display()))
+        }
     }
+}
+
+fn write_text_profile(profile: &InstrumentationProfile, output: impl Write) -> Result<()> {
+    let mut out = BufWriter::new(output);
+    if profile.has_csir_level_profile() {
+        writeln!(out, ":csir")?;
+    } else if profile.is_ir_level_profile() {
+        writeln!(out, ":ir")?;
+    }
+    if profile.is_entry_first() {
+        writeln!(out, ":entry_first")?;
+    }
+    for function in profile.records() {
+        let name = function
+            .name()
+            .context("cannot write an unnamed function")?;
+        let hash = function.hash.context("missing function hash")?;
+        writeln!(out, "{name}\n{hash}\n{}", function.counts().len())?;
+        for count in function.counts() {
+            writeln!(out, "{count}")?;
+        }
+        if let Some(data) = &function.record.data {
+            write_value_sites(&mut out, data, &profile.symtab)?;
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn write_value_sites(
+    out: &mut impl Write,
+    data: &ValueProfDataRecord,
+    symbols: &Symtab,
+) -> Result<()> {
+    let kinds = [
+        (ValueKind::IndirectCallTarget, &data.indirect_callsites),
+        (ValueKind::MemOpSize, &data.mem_op_sizes),
+    ];
+    let num_kinds = kinds.iter().filter(|(_, sites)| !sites.is_empty()).count();
+    if num_kinds == 0 {
+        return Ok(());
+    }
+    writeln!(out, "{num_kinds}")?;
+    for (kind, sites) in kinds {
+        if sites.is_empty() {
+            continue;
+        }
+        writeln!(out, "{}\n{}", kind as u32, sites.len())?;
+        for site in sites {
+            writeln!(out, "{}", site.len())?;
+            for &InstrProfValueData { value, count } in site {
+                match kind {
+                    ValueKind::IndirectCallTarget => {
+                        let target = if value == 0 {
+                            "** External Symbol **"
+                        } else {
+                            symbols.get(value).context("unknown indirect call target")?
+                        };
+                        writeln!(out, "{target}:{count}")?;
+                    }
+                    ValueKind::MemOpSize => writeln!(out, "{value}:{count}")?,
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn scale_counts(record: &mut InstrProfRecord, weight: u64) {
@@ -400,7 +473,7 @@ fn scale_counts(record: &mut InstrProfRecord, weight: u64) {
 }
 
 fn enable_debug_logging() -> anyhow::Result<()> {
-    let fmt = tracing_subscriber::fmt::Layer::default();
+    let fmt = tracing_subscriber::fmt::Layer::default().with_writer(io::stderr);
     let subscriber = fmt
         .with_filter(filter_fn(|metadata| {
             metadata.target().contains("llvm_profparser")

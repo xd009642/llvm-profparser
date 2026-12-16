@@ -10,6 +10,7 @@ pub mod reporting;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct CoverageMappingInfo {
+    /// Filename tables in file ID order, with compilation directories applied.
     pub cov_map: FxHashMap<u64, Vec<PathBuf>>,
     pub cov_fun: Vec<FunctionRecordV3>,
     pub prof_counts: Option<Vec<u64>>,
@@ -19,15 +20,9 @@ pub struct CoverageMappingInfo {
 }
 
 impl CoverageMappingInfo {
-    /// Resolve relative filenames against the compilation directory at index zero.
-    /// Remapped builds can have a relative compilation directory.
+    /// Return the resolved paths without changing the file IDs used by regions.
     pub fn get_files_from_id(&self, id: u64) -> Vec<PathBuf> {
-        let Some((dir, files)) = self.cov_map.get(&id).and_then(|paths| paths.split_first()) else {
-            return Vec::new();
-        };
-        std::iter::once(dir.clone())
-            .chain(files.iter().map(|file| dir.join(file)))
-            .collect()
+        self.cov_map.get(&id).cloned().unwrap_or_default()
     }
 }
 
