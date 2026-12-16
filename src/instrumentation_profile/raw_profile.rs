@@ -410,6 +410,11 @@ where
             // when both sections have the same number of entries. NameRef uses
             // the first eight MD5 bytes as a little-endian u64 on every target.
             while !names_section.is_empty() {
+                // Windows ARM profiles can include zero padding at name block boundaries.
+                if names_section[0] == 0 {
+                    names_section = &names_section[1..];
+                    continue;
+                }
                 let (rest, names) = parse_string_ref(names_section)?;
                 debug!(
                     "Complete names string: '{}'. Read {} bytes",
@@ -731,6 +736,31 @@ mod tests {
                 "prefix length {}",
                 len
             );
+        }
+    }
+
+    /// Windows ARM can include zero padding around and between name blocks (#35).
+    #[test]
+    fn padded_raw_profile_names() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/profdata/llvm-15/basic.profraw");
+        let mut bytes = std::fs::read(path).expect("read v8 profile");
+        // The fixture has an 88-byte header, one 48-byte record and one counter.
+        let names_start = 88 + 48 + 8;
+        assert_eq!(&bytes[names_start..], b"\x04\0main\0\0");
+        for names in [
+            &b"\0\0\0\x04\0main\0\0\0"[..],
+            &b"\x03\0foo\0\x04\0main"[..],
+        ] {
+            bytes[56..64].copy_from_slice(&(names.len() as u64).to_le_bytes());
+            bytes.truncate(names_start);
+            bytes.extend_from_slice(names);
+            bytes.resize(bytes.len().next_multiple_of(8), 0);
+
+            let profile = crate::parse_bytes(&bytes).expect("padded names section");
+            let main = profile.find_record_by_name("main").expect("resolved main");
+            assert_eq!(main.counts(), &[1]);
+            assert!(!profile.symtab.contains(compute_hash("")));
         }
     }
 

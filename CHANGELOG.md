@@ -6,6 +6,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Fixed
+- Parse Windows ARM raw profiles with padded function names.
 - Preserve unnamed records when merging profiles in either input order.
 - Combine counts for matching function names and structural hashes even when a name hash is missing.
 - Validate text output in `profparser merge` before truncating the output file or writing to stdout.
