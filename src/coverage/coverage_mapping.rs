@@ -99,13 +99,18 @@ fn read_mapping_info(object: &Path) -> Result<CoverageMappingInfo> {
 
     debug!("Parsed prf_data section: {:?}", prof_data);
 
-    let cov_fun = object_file
+    let cov_fun_section = object_file
         .section_by_name("__llvm_covfun")
         .or(object_file.section_by_name(".lcovfun"))
-        .map(|x| parse_coverage_functions(object_file.endianness(), &x))
         .ok_or(SectionReadError::MissingSection(
             LlvmSection::CoverageFunctions,
-        ))??;
+        ))?;
+    let cov_fun = parse_coverage_functions(
+        object_file.endianness(),
+        cov_fun_section
+            .data()
+            .map_err(|_| SectionReadError::EmptySection(LlvmSection::CoverageFunctions))?,
+    )?;
 
     debug!("Parsed covfun section: {:?}", cov_fun);
 
@@ -413,89 +418,70 @@ fn parse_filename_tables(
 // But in practice there haven’t been any non-additive changes to the covfun format
 // in a long time, which is why you can get away with parsing them independently,
 // at least for now.
-fn parse_coverage_functions<'data, R: ReadRef<'data>>(
-    endian: Endianness,
-    section: &Section<'data, '_, R>,
-) -> Result<Vec<FunctionRecordV3>, SectionReadError> {
-    debug!("Parsing coverage functions");
-    if let Ok(original_data) = section.data() {
-        let mut bytes = original_data;
-        let mut res = vec![];
-        let section_len = bytes.len();
-        while !bytes.is_empty() {
-            let name_hash = endian.read_u64(bytes[0..8].try_into().unwrap());
-            let data_len = endian.read_u32(bytes[8..12].try_into().unwrap());
-            let fn_hash = endian.read_u64(bytes[12..20].try_into().unwrap());
-            let filenames_ref = endian.read_u64(bytes[20..28].try_into().unwrap());
-            let header = FunctionRecordHeader {
-                name_hash,
-                data_len,
-                fn_hash,
-                filenames_ref,
-            };
-            let _start_len = bytes[28..].len();
-            bytes = &bytes[28..];
+fn parse_coverage_functions(endian: Endianness, mut bytes: &[u8]) -> Result<Vec<FunctionRecordV3>> {
+    let mut functions = Vec::new();
+    while !bytes.is_empty() {
+        let (raw, data) = bytes
+            .split_first_chunk::<28>()
+            .context("truncated coverage function header")?;
+        let header = FunctionRecordHeader {
+            name_hash: endian.read_u64(raw[..8].try_into().expect("eight name hash bytes")),
+            data_len: endian.read_u32(raw[8..12].try_into().expect("four length bytes")),
+            fn_hash: endian.read_u64(raw[12..20].try_into().expect("eight function hash bytes")),
+            filenames_ref: endian
+                .read_u64(raw[20..].try_into().expect("eight filename hash bytes")),
+        };
+        let (payload, rest) = data
+            .split_at_checked(header.data_len as usize)
+            .context("truncated coverage function payload")?;
+        functions.push(
+            parse_function_mapping(header, payload).context("invalid coverage function mapping")?,
+        );
 
-            let (data, id_len) = parse_leb128::<NomError<_>>(bytes).unwrap();
-            bytes = data;
-            let mut filename_indices = vec![];
-            for _ in 0..id_len {
-                let (data, id) = parse_leb128::<NomError<_>>(bytes).unwrap(); // Issue
-                filename_indices.push(id);
-                bytes = data;
-            }
-
-            let (data, expr_len) = parse_leb128::<NomError<_>>(bytes).unwrap();
-            let expr_len = expr_len as usize;
-            bytes = data;
-            let mut exprs = vec![Expression::default(); expr_len];
-            for i in 0..expr_len {
-                let (data, lhs) = parse_leb128::<NomError<_>>(bytes).unwrap();
-                let (data, rhs) = parse_leb128::<NomError<_>>(data).unwrap();
-                let lhs = parse_counter(lhs, &mut exprs);
-                let rhs = parse_counter(rhs, &mut exprs);
-                exprs[i].lhs = lhs;
-                exprs[i].rhs = rhs;
-                bytes = data;
-            }
-
-            let (data, regions) =
-                parse_mapping_regions(bytes, &filename_indices, &mut exprs).unwrap();
-
-            res.push(FunctionRecordV3 {
-                header,
-                regions,
-                expressions: exprs,
-            });
-
-            // Todo set couners for expansion regions - counter of expansion region is the counter
-            // of the first region from the expanded file. This requires multiple passes to
-            // correctly propagate across all nested regions. N.B. I haven't seen any expansion
-            // regions in use so may not be an issue!
-
-            bytes = data;
-            let function_len = section_len - bytes.len(); // this should match header
-
-            let padding = if function_len < section_len && (function_len & 0x07) != 0 {
-                8 - (function_len & 0x07)
-            } else {
-                0
-            };
-
-            if padding > bytes.len() {
-                break;
-            }
-            // Now apply padding, and if hash is 0 move on as it's a dummy otherwise add to result
-            // And decide what end type will be
-            bytes = &bytes[padding..];
-        }
-        Ok(res)
-    } else {
-        error!("Can't read data for coverage function section");
-        Err(SectionReadError::EmptySection(
-            LlvmSection::CoverageFunctions,
-        ))
+        // Records start on eight-byte boundaries. The last record can omit padding.
+        let len = raw.len() + payload.len();
+        let padding = len.next_multiple_of(8) - len;
+        bytes = &rest[padding.min(rest.len())..];
     }
+    Ok(functions)
+}
+
+fn parse_function_mapping(
+    header: FunctionRecordHeader,
+    mut data: &[u8],
+) -> Result<FunctionRecordV3> {
+    use leb128::read::unsigned;
+
+    let file_count = unsigned(&mut data)?;
+    let mut filename_indices = Vec::new();
+    for _ in 0..file_count {
+        filename_indices.push(unsigned(&mut data)?);
+    }
+
+    // Check for at least one byte per operand before allocating the expression table.
+    let expr_count = usize::try_from(unsigned(&mut data)?)?;
+    anyhow::ensure!(
+        expr_count <= data.len() / 2,
+        "truncated coverage expressions"
+    );
+    let mut expressions = vec![Expression::default(); expr_count];
+    for i in 0..expr_count {
+        let lhs = parse_counter(unsigned(&mut data)?, &mut expressions);
+        let rhs = parse_counter(unsigned(&mut data)?, &mut expressions);
+        expressions[i].lhs = lhs;
+        expressions[i].rhs = rhs;
+    }
+
+    let (_, regions) = parse_mapping_regions(data, &filename_indices, &mut expressions)
+        .map_err(|_| anyhow::anyhow!("invalid coverage mapping regions"))?;
+
+    // TODO: Propagate counters from the first region of each expanded file to its
+    // expansion region. Nested expansions may require multiple passes.
+    Ok(FunctionRecordV3 {
+        header,
+        regions,
+        expressions,
+    })
 }
 
 /// Parses `__llvm_prf_names`: a sequence of length-prefixed, optionally zlib-compressed chunks
@@ -777,6 +763,31 @@ mod tests {
         compute_hash, InstrProfRecord, NamedInstrProfRecord,
     };
     use std::sync::Arc;
+
+    /// An empty section has no functions. Every nonempty record needs a full header and mapping.
+    #[test]
+    fn truncated_coverage_functions_return_errors() {
+        let parse = |bytes: &[u8]| parse_coverage_functions(Endianness::Little, bytes);
+        assert!(parse(&[]).expect("empty section").is_empty());
+        for len in 1..=28 {
+            assert!(parse(&[0; 28][..len]).is_err(), "accepted {} bytes", len);
+        }
+
+        // First mapping from tests/data/cov/simple_project, without its alignment padding.
+        let mapping = [1, 1, 0, 1, 1, 4, 1, 3, 2];
+        let mut record = vec![0; 28];
+        record[8] = mapping.len() as u8;
+        record.extend_from_slice(&mapping);
+        assert_eq!(parse(&record).expect("complete record").len(), 1);
+
+        // The declared payload must fit, and the decoder must stop at its boundary
+        // even when the rest of the section contains bytes that would complete it.
+        assert!(parse(&record[..record.len() - 1]).is_err());
+        for len in 1..mapping.len() {
+            record[8] = len as u8;
+            assert!(parse(&record).is_err(), "accepted {} mapping bytes", len);
+        }
+    }
 
     /// Even when NumCounters fits, the rest of the record must be present.
     #[test]
