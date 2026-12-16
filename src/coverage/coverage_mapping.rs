@@ -977,19 +977,36 @@ mod tests {
         }
     }
 
-    /// Bad objects must follow the same error policy on either side of a valid one.
+    /// Missing and malformed objects follow the same policy alone or alongside a valid object.
     #[test]
     fn object_errors_respect_the_policy_in_any_position() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/cov");
         let good = dir.join("simple_project");
-        let bad = dir.join("simple_project.profraw");
-        let profile = crate::parse(&bad).expect("fixture profile");
-        for objects in [[bad.clone(), good.clone()], [good.clone(), bad.clone()]] {
-            let strict = CoverageMapping::new(&objects, &profile, false).expect("valid profile");
-            assert!(strict.generate_report().is_err());
-            let lenient = CoverageMapping::new(&objects, &profile, true).expect("valid profile");
-            let report = lenient.generate_report().expect("skip invalid objects");
-            assert!(report.files.values().any(|file| file.max_hits() > 0));
+        let profile_path = dir.join("simple_project.profraw");
+        let profile = crate::parse(&profile_path).expect("fixture profile");
+        let report = |objects: &[PathBuf], allow_parsing_failures| {
+            CoverageMapping::new(objects, &profile, allow_parsing_failures)
+                .expect("valid profile")
+                .generate_report()
+        };
+        let expected = report(std::slice::from_ref(&good), false).expect("valid object");
+        assert!(expected.files.values().any(|file| file.max_hits() > 0));
+
+        for bad in [dir.join("missing-object"), profile_path] {
+            let alone = std::slice::from_ref(&bad);
+            assert!(report(alone, false).is_err(), "accepted {:?}", bad);
+            let empty = report(alone, true).expect("skip the only object");
+            assert!(empty.files.is_empty());
+
+            for objects in [[bad.clone(), good.clone()], [good.clone(), bad]] {
+                assert!(report(&objects, false).is_err(), "accepted {:?}", objects);
+                let actual = report(&objects, true).expect("skip invalid object");
+                assert_eq!(actual.files.len(), expected.files.len());
+                for (path, file) in &expected.files {
+                    assert_eq!(actual.files[path].hits, file.hits);
+                    assert_eq!(actual.files[path].hits_by_function, file.hits_by_function);
+                }
+            }
         }
     }
 
