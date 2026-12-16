@@ -130,13 +130,7 @@ fn read_value_profile_data<'a>(
                 }
             };
             let (bytes, _) = skip_to_content(bytes2)?;
-            let (bytes, n_sites) = match read_digit(bytes) {
-                Ok(s) => s,
-                Err(_) => {
-                    input = bytes;
-                    continue;
-                }
-            };
+            let (bytes, n_sites) = read_digit(bytes)?;
             input = bytes;
             for _j in 0..n_sites {
                 let (bytes, _) = skip_to_content(input)?;
@@ -468,6 +462,16 @@ mod tests {
             let bad_hash = format!("foo\n{overflow}\n1\n5{ending}");
             assert!(crate::parse_bytes(bad_counter.as_bytes()).is_err());
             assert!(crate::parse_bytes(bad_hash.as_bytes()).is_err());
+        }
+    }
+
+    /// Once a value kind has been read, its site count cannot start a new function.
+    #[test]
+    fn overflowing_site_count_is_not_a_function_name() {
+        let overflow = u128::from(u64::MAX) + 1;
+        for kind in [0, 1] {
+            let text = format!("foo\n10\n1\n5\n1\n{kind}\n{overflow}\n1\n1\n2\n");
+            assert!(crate::parse_bytes(text.as_bytes()).is_err());
         }
     }
 

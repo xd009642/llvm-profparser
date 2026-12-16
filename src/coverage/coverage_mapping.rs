@@ -466,8 +466,10 @@ fn parse_function_mapping(
     );
     let mut expressions = vec![Expression::default(); expr_count];
     for i in 0..expr_count {
-        let lhs = parse_counter(unsigned(&mut data)?, &mut expressions);
-        let rhs = parse_counter(unsigned(&mut data)?, &mut expressions);
+        let lhs = parse_counter(unsigned(&mut data)?, &mut expressions)
+            .context("invalid left expression reference")?;
+        let rhs = parse_counter(unsigned(&mut data)?, &mut expressions)
+            .context("invalid right expression reference")?;
         expressions[i].lhs = lhs;
         expressions[i].rhs = rhs;
     }
@@ -518,7 +520,7 @@ fn parse_profile_names<'data, R: ReadRef<'data>>(
 fn parse_mapping_regions<'a>(
     mut bytes: &'a [u8],
     file_indices: &[u64],
-    expressions: &mut Vec<Expression>,
+    expressions: &mut [Expression],
 ) -> IResult<&'a [u8], Vec<CounterMappingRegion>> {
     const GAP_REGION_BIT: u64 = 1 << 31;
 
@@ -535,7 +537,12 @@ fn parse_mapping_regions<'a>(
             let (data, raw_header) = parse_leb128(bytes)?;
             bytes = data;
             let mut expanded_file_id = 0;
-            let mut counter = parse_counter(raw_header, expressions);
+            let mut decode_counter = |value| {
+                parse_counter(value, expressions).ok_or_else(|| {
+                    nom::Err::Failure(NomError::new(data, nom::error::ErrorKind::Verify))
+                })
+            };
+            let mut counter = decode_counter(raw_header)?;
             if counter.is_zero() {
                 if raw_header & Counter::ENCODING_EXPANSION_REGION_BIT > 0 {
                     kind = RegionKind::Expansion;
@@ -556,8 +563,8 @@ fn parse_mapping_regions<'a>(
                             let (data, c1) = parse_leb128(bytes)?;
                             let (data, c2) = parse_leb128(data)?;
 
-                            counter = parse_counter(c1, expressions);
-                            false_count = parse_counter(c2, expressions);
+                            counter = decode_counter(c1)?;
+                            false_count = decode_counter(c2)?;
                             bytes = data;
                         }
                         Ok(RegionKind::MCDCBranch) => {
@@ -565,8 +572,8 @@ fn parse_mapping_regions<'a>(
                             let (data, c1) = parse_leb128(bytes)?;
                             let (data, c2) = parse_leb128(data)?;
 
-                            counter = parse_counter(c1, expressions);
-                            false_count = parse_counter(c2, expressions);
+                            counter = decode_counter(c1)?;
+                            false_count = decode_counter(c2)?;
 
                             let (data, id1) = parse_leb128(data)?;
                             let (data, tid1) = parse_leb128(data)?;
@@ -724,10 +731,9 @@ fn parse_profile_counters<'data, R: ReadRef<'data>>(
     }
 }
 
-/// The equivalent llvm function is `RawCoverageMappingReader::decodeCounter`. This makes it
-/// stateless as I don't want to be maintaining an expression vector and clearing it and
-/// repopulating for every function record.
-fn parse_counter(input: u64, exprs: &mut Vec<Expression>) -> Counter {
+/// LLVM encodes the operation on the reference, so a forward reference sets the
+/// kind of an expression whose operands may still be unread.
+fn parse_counter(input: u64, exprs: &mut [Expression]) -> Option<Counter> {
     let ty = (Counter::ENCODING_TAG_MASK & input) as u8;
     let id = input >> 2; // For zero we don't actually care about this but we'll still do it
     let kind = match ty {
@@ -739,21 +745,13 @@ fn parse_counter(input: u64, exprs: &mut Vec<Expression>) -> Counter {
             } else {
                 ExprKind::Add
             };
-            let id = id as usize;
-            if exprs.len() <= id {
-                debug!(
-                    "Not enough expressions resizing {}->{}",
-                    exprs.len(),
-                    id + 1
-                );
-                exprs.resize(id + 1, Expression::default());
-            }
-            exprs[id].set_kind(expr_kind);
+            let index = usize::try_from(id).ok()?;
+            exprs.get_mut(index)?.set_kind(expr_kind);
             CounterType::Expression(expr_kind)
         }
         _ => unreachable!(),
     };
-    Counter { kind, id }
+    Some(Counter { kind, id })
 }
 
 #[cfg(test)]
@@ -787,6 +785,27 @@ mod tests {
             record[8] = len as u8;
             assert!(parse(&record).is_err(), "accepted {} mapping bytes", len);
         }
+    }
+
+    /// Expression references may point forward, but must stay in the declared table.
+    #[test]
+    fn coverage_expression_references_must_be_declared() {
+        let parse = |mapping: &[u8]| {
+            let mut record = vec![0; 28];
+            record[8] = mapping.len() as u8;
+            record.extend_from_slice(mapping);
+            parse_coverage_functions(Endianness::Little, &record)
+        };
+        // Counter tag 3 is addition. Encoded counters 3 and 7 refer to expressions 0 and 1.
+        let valid = [
+            1, 1, 2, 7, 1, 1, 5, // two expressions, the first referring to the second
+            1, 3, 1, 16, 0, 33, // one code region referring to the first
+        ];
+        let functions = parse(&valid).expect("valid forward reference");
+        assert_eq!(functions[0].expressions[1].kind, ExprKind::Add);
+        assert!(parse(&[1, 1, 0, 1, 3, 1, 16, 0, 33]).is_err());
+        assert!(parse(&[1, 1, 1, 7, 1, 1, 3, 1, 16, 0, 33]).is_err());
+        assert!(parse(&[1, 1, 0, 1, 32, 1, 3, 1, 16, 0, 33]).is_err());
     }
 
     /// Even when NumCounters fits, the rest of the record must be present.
@@ -1036,8 +1055,13 @@ mod tests {
                 &[5, 1, 5, 0, 13], // true arm at 3:5..3:13
             ]
             .concat();
-            let (_, regions) =
-                parse_mapping_regions(&bytes, &[0], &mut vec![]).expect("valid mapping regions");
+            // The false branch refers to expression 0, the condition count minus true hits.
+            let mut expressions = [Expression::new(
+                Counter::instrumentation(0),
+                Counter::instrumentation(1),
+            )];
+            let (_, regions) = parse_mapping_regions(&bytes, &[0], &mut expressions)
+                .expect("valid mapping regions");
             let mut report = CoverageReport::default();
             for (region, count) in regions.iter().zip([10, 3, 3]) {
                 report.insert_region(&paths, "main", region, count);
@@ -1059,7 +1083,7 @@ mod tests {
             16, 1, 1, 3, 7, // #if 0 through #endif at 2:1..5:7
         ];
         let (_, regions) =
-            parse_mapping_regions(&bytes, &[0], &mut vec![]).expect("valid mapping regions");
+            parse_mapping_regions(&bytes, &[0], &mut []).expect("valid mapping regions");
         assert_eq!(regions[0].kind, RegionKind::Code);
         assert_eq!(regions[0].count, Counter::instrumentation(0));
         assert_eq!(regions[1].kind, RegionKind::Skipped);
@@ -1076,7 +1100,7 @@ mod tests {
             5, 0, 14, 2, 4, // code 2:14..4:4
         ];
         let (_, regions) =
-            parse_mapping_regions(&bytes, &[0], &mut vec![]).expect("valid mapping regions");
+            parse_mapping_regions(&bytes, &[0], &mut []).expect("valid mapping regions");
         assert_eq!(regions[0].kind, RegionKind::Gap);
         assert_eq!(regions[0].loc.column_end, 14);
         assert_eq!(regions[1].kind, RegionKind::Code);

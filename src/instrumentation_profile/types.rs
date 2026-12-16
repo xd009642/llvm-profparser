@@ -296,19 +296,24 @@ impl InstrumentationProfile {
         // Resolve the source's latest version by key since our indices can differ.
         for &index in other.record_name_lookup.values() {
             let record = &other.records[index];
-            if let (Some(name), Some(_)) = (&record.name, record.name_hash) {
+            if let Some(name) = &record.name {
                 let merged = self.record_key_lookup[&(name.clone(), record.hash)];
                 self.record_name_lookup.insert(name.clone(), merged);
             }
         }
     }
 
+    /// Match by name and structural hash. A name hash is only needed for symbol lookup.
     /// Keep unresolved records separate because their counters cannot be matched by name.
     pub fn merge_record(&mut self, record: &NamedInstrProfRecord) {
-        if let (Some(name), Some(hash)) = (&record.name, record.name_hash) {
-            self.symtab.add_func_name_with_hash(name.clone(), hash);
+        if let Some(name) = &record.name {
+            if let Some(hash) = record.name_hash {
+                self.symtab.add_func_name_with_hash(name.clone(), hash);
+            }
             if let Some(index) = self.record_key_lookup.get(&(name.clone(), record.hash)) {
-                self.records[*index].record.merge(&record.record);
+                let existing = &mut self.records[*index];
+                existing.name_hash = existing.name_hash.or(record.name_hash);
+                existing.record.merge(&record.record);
                 self.record_name_lookup.insert(name.clone(), *index);
                 return;
             }
@@ -361,7 +366,7 @@ impl InstrumentationProfile {
         self.record_key_lookup.clear();
         self.records.reserve(records.len());
         for record in records {
-            if record.name_hash.is_some() {
+            if record.name.is_some() {
                 self.try_merge_record(&record)?;
             } else {
                 self.push_record(record);
@@ -903,6 +908,50 @@ mod tests {
                 .expect("unnamed record");
             assert_eq!(unresolved.counts(), &[1]);
         }
+    }
+
+    /// The optional name hash indexes a function but does not determine its counter layout.
+    #[test]
+    fn merging_named_records_with_one_missing_name_hash() {
+        let hashed = record(7, &[2]);
+        let mut unhashed = record(7, &[3]);
+        unhashed.name_hash = None;
+        let expected = record(7, &[5]);
+        for (first, last) in [(&hashed, &unhashed), (&unhashed, &hashed)] {
+            let mut base = InstrumentationProfile::default();
+            base.push_record(first.clone());
+            let mut other = InstrumentationProfile::default();
+            other.push_record(last.clone());
+            let mut combined = base.clone();
+            combined.push_record(last.clone());
+            base.merge(&other);
+            for merged in [base, combined.normalize().expect("matching layouts")] {
+                assert_eq!(merged.records(), std::slice::from_ref(&expected));
+                assert_eq!(
+                    merged.find_record_by_hash(compute_hash("function")),
+                    Some(&expected)
+                );
+            }
+        }
+    }
+
+    /// The most recently updated layout stays current when a profile without name hashes
+    /// is merged again, even if that layout was inserted first.
+    #[test]
+    fn merging_without_name_hashes_preserves_the_latest_version() {
+        let mut source = InstrumentationProfile::default();
+        for mut contribution in [record(7, &[1]), record(8, &[2, 3]), record(7, &[4])] {
+            contribution.name_hash = None;
+            source.merge_record(&contribution);
+        }
+        let mut merged = InstrumentationProfile::default();
+        merged.merge(&source);
+        assert_eq!(merged.records().len(), 2);
+        let latest = merged
+            .find_record_by_name("function")
+            .expect("merged function");
+        assert_eq!(latest.hash, Some(7));
+        assert_eq!(latest.counts(), &[5]);
     }
 
     /// Normalization combines duplicate contributions independent of ordering.
