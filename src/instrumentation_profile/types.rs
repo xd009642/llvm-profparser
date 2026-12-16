@@ -3,6 +3,7 @@ use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
 use std::convert::TryInto;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use tracing::warn;
 
@@ -505,7 +506,8 @@ fn merge_site_records(dst: &mut InstrProfValueSiteRecord, src: &InstrProfValueSi
     });
 }
 
-#[derive(Clone, Debug, Default, Eq, Hash)]
+/// Equality, ordering and hashing use only `value` so observations can accumulate counts.
+#[derive(Clone, Debug, Default, Eq)]
 pub struct InstrProfValueData {
     pub value: u64,
     pub count: u64,
@@ -542,6 +544,12 @@ impl Ord for InstrProfValueData {
 impl PartialEq for InstrProfValueData {
     fn eq(&self, other: &Self) -> bool {
         self.value == other.value
+    }
+}
+
+impl Hash for InstrProfValueData {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.value.hash(state);
     }
 }
 
@@ -608,6 +616,33 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(8, 8), (16, 7)]
         );
+    }
+
+    /// Changing a count preserves the hash key of both the value and the enclosing record.
+    #[test]
+    fn value_profile_hash_ignores_observation_count() {
+        use std::collections::HashSet;
+        use std::hash::BuildHasher;
+
+        let first = InstrProfValueData { value: 1, count: 0 };
+        let second = InstrProfValueData { value: 1, count: 1 };
+        let mut records = HashSet::new();
+        let hasher = records.hasher();
+        assert_eq!(first, second);
+        assert_eq!(hasher.hash_one(&first), hasher.hash_one(&second));
+
+        let with_observation = |observation| {
+            let mut named = record(7, &[1]);
+            named.record.data = Some(Box::new(ValueProfDataRecord {
+                indirect_callsites: vec![vec![observation]],
+                ..Default::default()
+            }));
+            named
+        };
+        records.insert(with_observation(first));
+        let other = with_observation(second);
+        assert!(records.contains(&other));
+        assert!(!records.insert(other));
     }
 
     /// Site observations are keyed by value, independent of input ordering or cardinality.
