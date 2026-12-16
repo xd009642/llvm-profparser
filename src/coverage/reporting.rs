@@ -37,6 +37,8 @@ impl CoverageReport {
     pub fn apply_remapping(&mut self, remapping: &PathRemapping) {
         for (path, result) in std::mem::take(&mut self.files) {
             let dest = match path.strip_prefix(&remapping.source) {
+                // Joining an empty suffix would append a directory separator to a file path.
+                Ok(suffix) if suffix.as_os_str().is_empty() => remapping.dest.clone(),
                 Ok(suffix) => remapping.dest.join(suffix),
                 Err(_) => path,
             };
@@ -262,6 +264,21 @@ mod tests {
         ] {
             assert_eq!(input.parse::<PathRemapping>(), Err(error), "{input:?}");
         }
+    }
+
+    /// A trailing separator prevents opening a file even though path equality ignores it.
+    #[test]
+    fn remapping_a_single_file_preserves_the_exact_destination() {
+        let mut report = CoverageReport::default();
+        report.files.entry("/root/src/lib.rs".into()).or_default();
+        let remapping = "/root/src/lib.rs,/home/me/lib.rs"
+            .parse()
+            .expect("valid path pair");
+
+        report.apply_remapping(&remapping);
+
+        let path = report.files.keys().next().expect("remapped file");
+        assert_eq!(path.as_os_str(), "/home/me/lib.rs");
     }
 
     /// A collision combines both files' coverage regardless of which path sorts first.
