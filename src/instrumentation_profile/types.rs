@@ -303,18 +303,17 @@ impl InstrumentationProfile {
         }
     }
 
+    /// Keep unresolved records separate because their counters cannot be matched by name.
     pub fn merge_record(&mut self, record: &NamedInstrProfRecord) {
-        if let Some(hash) = record.name_hash {
-            self.symtab.names.insert(hash, record.name_arc_unchecked());
-            if let Some(name) = record.name.as_ref() {
-                if let Some(index) = self.record_key_lookup.get(&(name.clone(), record.hash)) {
-                    self.records[*index].record.merge(&record.record);
-                    self.record_name_lookup.insert(name.clone(), *index);
-                    return;
-                }
+        if let (Some(name), Some(hash)) = (&record.name, record.name_hash) {
+            self.symtab.add_func_name_with_hash(name.clone(), hash);
+            if let Some(index) = self.record_key_lookup.get(&(name.clone(), record.hash)) {
+                self.records[*index].record.merge(&record.record);
+                self.record_name_lookup.insert(name.clone(), *index);
+                return;
             }
-            self.push_record_without_symtab(record.clone());
         }
+        self.push_record_without_symtab(record.clone());
     }
 
     pub(crate) fn has_duplicate_records(&self) -> bool {
@@ -422,10 +421,6 @@ impl NamedInstrProfRecord {
 
     pub fn hash_unchecked(&self) -> u64 {
         self.hash.unwrap_or_default()
-    }
-
-    pub(crate) fn name_arc_unchecked(&self) -> Arc<str> {
-        self.name.clone().unwrap_or_default()
     }
 
     pub fn name_unchecked(&self) -> String {
@@ -864,6 +859,50 @@ mod tests {
         assert_eq!(profile.find_record_by_hash(hash), Some(&second));
         assert_eq!(profile.find_record_by_hashes(hash, 7), Some(&first));
         assert_eq!(profile.find_record_by_hashes(hash, 8), Some(&second));
+    }
+
+    /// An unresolved raw record keeps its counters regardless of which profile is merged first.
+    #[test]
+    fn merging_preserves_unnamed_records_in_either_order() {
+        use std::fs;
+        use std::io::Write;
+
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/profdata/llvm-15");
+        let named = dir.join("bar3-1.proftext");
+        let mut raw = fs::read(dir.join("basic.profraw")).expect("read raw profile");
+        // Split the name in the names section without changing the record's reference.
+        assert_eq!(&raw[146..150], b"main");
+        raw[147] = 1;
+        let unnamed = std::env::temp_dir().join(format!(
+            "llvm-profparser-unnamed-{}.profraw",
+            std::process::id()
+        ));
+        fs::File::create_new(&unnamed)
+            .expect("create raw profile")
+            .write_all(&raw)
+            .expect("write raw profile");
+        let first = crate::merge_profiles(&[&unnamed, &named]);
+        let last = crate::merge_profiles(&[&named, &unnamed]);
+        fs::remove_file(unnamed).expect("remove raw profile");
+
+        let mut direct = crate::parse(&named).expect("parse named profile");
+        direct.merge(&crate::parse_bytes(&raw).expect("parse unresolved record"));
+        for merged in [
+            first.expect("unnamed first"),
+            last.expect("unnamed last"),
+            direct,
+        ] {
+            assert_eq!(merged.records().len(), 2);
+            let bar = merged.find_record_by_name("bar").expect("named record");
+            assert_eq!(bar.counts(), &[1, 2, 3]);
+            let unresolved = merged
+                .records()
+                .iter()
+                .find(|r| r.name.is_none())
+                .expect("unnamed record");
+            assert_eq!(unresolved.counts(), &[1]);
+        }
     }
 
     /// Normalization combines duplicate contributions independent of ordering.
