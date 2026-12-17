@@ -209,34 +209,13 @@ static ASSERT_CMDS_EXIST: LazyLock<()> = LazyLock::new(|| {
 });
 
 static KNOWN_FAILING_TESTS: &[(Option<u8>, &str)] = &[
-    (None, "flatten_instr.proftext"),
-    (None, "instr-remap.proftext"),
-    (None, "overlap_1.proftext"),
-    (None, "overlap_1_cs.proftext"),
-    (None, "overlap_1_vp.proftext"),
-    (None, "overlap_2.proftext"),
-    (None, "overlap_2_cs.proftext"),
-    (None, "overlap_2_vp.proftext"),
-    (None, "ir-basic.proftext"),
-    (None, "cs.proftext"),
-    (None, "mix_instr.proftext"),
-    (None, "mix_instr_small.proftext"),
-    (None, "FUnique.proftext"),
-    (None, "NoFUnique.proftext"),
-    (None, "CSIR_profile.proftext"),
-    (None, "IR_profile.proftext"),
-    (None, "same-name-1.proftext"),
-    (None, "same-name-2.proftext"),
-    (None, "multiple-profdata-merge.proftext"),
-    (None, "header-directives-1.proftext"),
-    (None, "cutoff.proftext"),
     (None, "vtable-value-prof.proftext"),
     (None, "pseudo-count-warm.proftext"),
     (None, "pseudo-count-hot.proftext"),
-    (None, "noncs.proftext"),
-    (None, "header-directives-2.proftext"),
-    (None, "header-directives-3.proftext"),
-    (None, "overflow-instr.proftext"),
+    (Some(12), "overflow-instr.proftext"),
+    (Some(13), "overflow-instr.proftext"),
+    (Some(14), "overflow-instr.proftext"),
+    (Some(15), "overflow-instr.proftext"),
 ];
 
 fn check_command(ext: &OsStr, llvm_version: u8) {
@@ -291,10 +270,15 @@ fn check_command(ext: &OsStr, llvm_version: u8) {
             println!("{}", String::from_utf8_lossy(&rust.stderr));
 
             let mut rust_struct: Output = serde_yaml::from_slice(&rust.stdout).unwrap();
-            if llvm_version == 11
-                && rust_struct.instrumentation_level == Some("IR  entry_first = 0".into())
-            {
-                rust_struct.instrumentation_level = Some("IR".into());
+            if let Some(level) = &mut rust_struct.instrumentation_level {
+                match (llvm_version, level.as_str()) {
+                    (11, "IR  entry_first = 0") => *level = "IR".into(),
+                    // LLVM 20 prints the loop-entry flag even when it is off.
+                    (20.., "IR  entry_first = 0" | "IR  entry_first = 1") => {
+                        level.push_str("  instrument_loop_entries = 0");
+                    }
+                    _ => {}
+                }
             }
 
             assert_eq!(rust_struct, llvm_struct);
