@@ -6,6 +6,13 @@ on:
   pull_request:
 
 jobs:
+  semver-checks:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
   linux:
     runs-on: ubuntu-latest
     strategy:
