@@ -1050,7 +1050,13 @@ mod tests {
             assert_eq!(result.hits[&condition], 10);
             assert_eq!(result.hits_by_function["main"][&condition], 10);
             assert_eq!(result.hits_for_line(2), Some(10));
-            assert_eq!(result.hits_for_line(3), Some(3));
+            let true_arm = SourceLocation {
+                line_start: 3,
+                column_start: 5,
+                line_end: 3,
+                column_end: 13,
+            };
+            assert_eq!(result.hits[&true_arm], 3);
         }
     }
 
@@ -1081,7 +1087,9 @@ mod tests {
     fn distinguishes_folded_and_untaken_outcomes() {
         let data = [
             1, 0, 0, 3, // one file, no expressions, three branches
-            32, 0, 0, 1, 1, 0, 2, 32, 0, 1, 1, 1, 0, 2, 32, 1, 0, 1, 1, 0, 2,
+            32, 0, 0, 1, 1, 0, 2, // both folded
+            32, 0, 1, 1, 1, 0, 2, // true folded
+            32, 1, 0, 1, 1, 0, 2, // false folded
         ];
         let result = function_coverage(&data, b"main\n1\n1\n0\n");
         let mut outcomes: Vec<_> = result
