@@ -17,7 +17,7 @@ use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use tracing::{debug, error, trace};
+use tracing::{debug, error};
 
 /// Stores the instrumentation profile and information from the coverage mapping sections in the
 /// object files in order to construct a coverage report. Inspired, from the LLVM implementation
@@ -208,107 +208,12 @@ impl<'a> CoverageMapping<'a> {
                     .map(String::as_str)
                     .unwrap_or("");
 
-                let base_region_ids = self.get_simple_counters(func);
-
-                let mut region_ids = base_region_ids.clone();
-
-                for region in func.regions.iter().filter(|x| !x.count.is_expression()) {
-                    let count = region_ids.get(&region.count).copied().unwrap_or_default();
-                    report.insert_region(paths, function_name, region, count);
-                }
-
-                let mut pending_exprs = vec![];
-
-                for (expr_index, expr) in func.expressions.iter().enumerate().rev() {
-                    let lhs = region_ids.get(&expr.lhs);
-                    let rhs = region_ids.get(&expr.rhs);
-                    match (lhs, rhs) {
-                        (Some(lhs), Some(rhs)) => {
-                            let count: i64 = match expr.kind {
-                                ExprKind::Subtract => {
-                                    trace!("Subtracting counts: {} - {}", lhs, rhs);
-                                    // TODO these saturating ops need investigation. Potentially
-                                    // something is wrong.
-                                    lhs.saturating_sub(*rhs)
-                                }
-                                ExprKind::Add => {
-                                    trace!("Adding counts: {} + {}", lhs, rhs);
-                                    lhs.saturating_add(*rhs)
-                                }
-                            };
-
-                            let counter = Counter {
-                                kind: CounterType::Expression(expr.kind),
-                                id: expr_index as _,
-                            };
-
-                            region_ids.insert(counter, count);
-                            for expr_region in func.regions.iter().filter(|x| {
-                                x.count.is_expression() && x.count.id == expr_index as u64
-                            }) {
-                                report.insert_region(paths, function_name, expr_region, count);
-                            }
-                        }
-                        _ => {
-                            let lhs_none = lhs.is_none();
-                            let rhs_none = rhs.is_none();
-                            // These counters have been optimised out, so just add then in as 0
-                            if lhs_none && expr.lhs.is_instrumentation() {
-                                region_ids.insert(expr.lhs, 0);
-                            }
-                            if rhs_none && expr.rhs.is_instrumentation() {
-                                region_ids.insert(expr.rhs, 0);
-                            }
-                            pending_exprs.push(Some((expr_index, expr)));
-                            continue;
-                        }
-                    }
-                }
-                let mut index = 0;
-                let mut cleared_expressions = 0;
-                let mut tries_left = pending_exprs.len() + 1;
-                while pending_exprs.len() != cleared_expressions {
-                    assert!(tries_left > 0);
-                    if index >= pending_exprs.len() {
-                        index = 0;
-                        tries_left -= 1;
-                    }
-                    let (expr_index, expr) = match pending_exprs[index].as_ref() {
-                        Some((idx, expr)) => (idx, expr),
-                        None => {
-                            index += 1;
-                            continue;
-                        }
-                    };
-                    let lhs = region_ids.get(&expr.lhs);
-                    let rhs = region_ids.get(&expr.rhs);
-                    match (lhs, rhs) {
-                        (Some(lhs), Some(rhs)) => {
-                            let count = match expr.kind {
-                                ExprKind::Subtract => lhs - rhs,
-                                ExprKind::Add => lhs + rhs,
-                            };
-
-                            let counter = Counter {
-                                kind: CounterType::Expression(expr.kind),
-                                id: *expr_index as _,
-                            };
-
-                            region_ids.insert(counter, count);
-                            for expr_region in func.regions.iter().filter(|x| {
-                                x.count.is_expression() && x.count.id == *expr_index as u64
-                            }) {
-                                report.insert_region(paths, function_name, expr_region, count);
-                            }
-                            pending_exprs[index] = None;
-                            cleared_expressions += 1;
-                        }
-                        _ => {
-                            index += 1;
-                            continue;
-                        }
-                    }
-                }
+                report.insert_function(
+                    paths,
+                    function_name,
+                    func,
+                    self.get_simple_counters(func),
+                )?;
             }
         }
         Ok(report)
@@ -332,22 +237,75 @@ impl<'a> CoverageMapping<'a> {
 }
 
 impl CoverageReport {
-    fn insert_region(
+    fn insert_function(
         &mut self,
         paths: &[PathBuf],
         function_name: &str,
-        region: &CounterMappingRegion,
-        count: i64,
-    ) {
-        // The code region already counts each evaluation of the condition.
-        if matches!(region.kind, RegionKind::Branch | RegionKind::MCDCBranch) {
-            return;
+        func: &FunctionRecordV3,
+        mut counters: FxHashMap<Counter, i64>,
+    ) -> Result<()> {
+        // Either outcome can depend on an expression, including one used only
+        // by a false counter. Resolve both before emitting each region once.
+        evaluate_expressions(&func.expressions, &mut counters)?;
+        let count = |counter: Counter| counters.get(&counter).copied().unwrap_or_default() as usize;
+        for region in &func.regions {
+            let result = self.files.entry(paths[region.file_id].clone()).or_default();
+            if matches!(region.kind, RegionKind::Branch | RegionKind::MCDCBranch) {
+                // llvm-cov export omits branches with both outcomes folded.
+                if region.count.is_zero() && region.false_count.is_zero() {
+                    continue;
+                }
+                result.branches.push(BranchRegion {
+                    loc: region.loc.clone(),
+                    function_name: strip_crate_hashes(function_name),
+                    true_count: (!region.count.is_zero()).then(|| count(region.count)),
+                    false_count: (!region.false_count.is_zero()).then(|| count(region.false_count)),
+                });
+            } else {
+                result.insert(function_name, region.loc.clone(), count(region.count));
+            }
         }
-        self.files
-            .entry(paths[region.file_id].clone())
-            .or_default()
-            .insert(function_name, region.loc.clone(), count as usize);
+        Ok(())
     }
+}
+
+fn evaluate_expressions(
+    expressions: &[Expression],
+    counters: &mut FxHashMap<Counter, i64>,
+) -> Result<()> {
+    // Expressions can refer to earlier or later entries. Only missing
+    // instrumentation counters (e.g. in an unused function) count as zero.
+    let mut pending: Vec<_> = expressions.iter().enumerate().rev().collect();
+    while !pending.is_empty() {
+        let before = pending.len();
+        pending.retain(|&(index, expr)| {
+            let operand = |counter: Counter| match counters.get(&counter) {
+                Some(&value) => Some(value),
+                None if counter.is_instrumentation() => Some(0),
+                None => None,
+            };
+            let (Some(lhs), Some(rhs)) = (operand(expr.lhs), operand(expr.rhs)) else {
+                return true;
+            };
+            let value = match expr.kind {
+                ExprKind::Subtract => lhs.saturating_sub(rhs),
+                ExprKind::Add => lhs.saturating_add(rhs),
+            };
+            counters.insert(
+                Counter {
+                    kind: CounterType::Expression(expr.kind),
+                    id: index as u64,
+                },
+                value,
+            );
+            false
+        });
+        anyhow::ensure!(
+            pending.len() < before,
+            "unresolved coverage counter expressions"
+        );
+    }
+    Ok(())
 }
 
 /// A shared function can appear in objects with different filename tables.
@@ -1040,38 +998,99 @@ mod tests {
         }
     }
 
+    fn function_coverage(data: &[u8], profile: &[u8]) -> CoverageResult {
+        let paths = [PathBuf::from("b.c")];
+        let header = FunctionRecordHeader {
+            name_hash: compute_hash("main"),
+            fn_hash: 1,
+            data_len: data.len() as u32,
+            filenames_ref: 0,
+        };
+        let func = parse_function_mapping(header, data).expect("valid function mapping");
+        let profile = crate::parse_bytes(profile).expect("valid counters");
+        let mapping = CoverageMapping::new(&[], &profile, false).expect("valid profile");
+        let mut report = CoverageReport::default();
+        report
+            .insert_function(&paths, "main", &func, mapping.get_simple_counters(&func))
+            .expect("valid mapping");
+        report.files.remove(&paths[0]).expect("mapped source file")
+    }
+
     /// Clang maps both the condition and its branch outcomes to the same source span.
     #[test]
     fn branch_outcomes_do_not_add_to_condition_hits() {
-        let paths = [PathBuf::from("b.c")];
         for branch in [
             &[32, 5, 2][..],      // branch with true and false counters
             &[48, 5, 2, 1, 0, 0], // MC/DC branch with additional condition IDs
         ] {
             let bytes = [
-                &[3, 1, 2, 7, 0, 15][..], // three regions, condition at 2:7..2:15
+                &[1, 0, 1, 1, 5][..], // one file, expression 0 = #0 - #1 (false hits)
+                &[3, 1, 2, 7, 0, 15], // three regions, condition at 2:7..2:15
                 branch,
                 &[0, 7, 0, 15],    // same span as the condition
                 &[5, 1, 5, 0, 13], // true arm at 3:5..3:13
             ]
             .concat();
-            // The false branch refers to expression 0, the condition count minus true hits.
-            let mut expressions = [Expression::new(
-                Counter::instrumentation(0),
-                Counter::instrumentation(1),
-            )];
-            let (_, regions) = parse_mapping_regions(&bytes, &[0], &mut expressions)
-                .expect("valid mapping regions");
-            let mut report = CoverageReport::default();
-            for (region, count) in regions.iter().zip([10, 3, 3]) {
-                report.insert_region(&paths, "main", region, count);
-            }
-            let result = &report.files[&paths[0]];
-            assert_eq!(result.hits[&regions[0].loc], 10);
-            assert_eq!(result.hits_by_function["main"][&regions[0].loc], 10);
+            let result = function_coverage(&bytes, b"main\n1\n2\n10\n3\n");
+            let condition = SourceLocation {
+                line_start: 2,
+                column_start: 7,
+                line_end: 2,
+                column_end: 15,
+            };
+            assert_eq!(
+                result.branches,
+                [BranchRegion {
+                    loc: condition.clone(),
+                    function_name: "main".into(),
+                    true_count: Some(3),
+                    false_count: Some(7),
+                }]
+            );
+            assert_eq!(result.hits[&condition], 10);
+            assert_eq!(result.hits_by_function["main"][&condition], 10);
             assert_eq!(result.hits_for_line(2), Some(10));
-            assert_eq!(result.hits[&regions[2].loc], 3);
+            assert_eq!(result.hits_for_line(3), Some(3));
         }
+    }
+
+    /// In a short-circuit OR the second operand runs only when the first was false.
+    /// Both counters of a branch can depend on other expressions.
+    #[test]
+    fn branch_expressions_on_the_same_line() {
+        let data = [
+            1, 0, 2, 1, 5, 2, 9, // e0 = #0 - #1, e1 = e0 - #2
+            2, // two branches on line 2
+            32, 5, 2, 2, 7, 0, 8, // #1 true, e0 false
+            32, 6, 9, 0, 12, 0, 13, // e1 true, #2 false
+        ];
+        let result = function_coverage(&data, b"main\n1\n3\n10\n3\n2\n");
+        let mut outcomes: Vec<_> = result
+            .branches
+            .iter()
+            .map(|b| (b.loc.column_start, b.true_count, b.false_count))
+            .collect();
+        outcomes.sort_unstable();
+        assert_eq!(outcomes, [(7, Some(3), Some(7)), (12, Some(5), Some(2))]);
+        assert_eq!(result.hits_for_line(2), None);
+    }
+
+    /// llvm-cov omits fully folded branches. A runtime count of zero still
+    /// represents an instrumented outcome, even when its sibling was folded.
+    #[test]
+    fn distinguishes_folded_and_untaken_outcomes() {
+        let data = [
+            1, 0, 0, 3, // one file, no expressions, three branches
+            32, 0, 0, 1, 1, 0, 2, 32, 0, 1, 1, 1, 0, 2, 32, 1, 0, 1, 1, 0, 2,
+        ];
+        let result = function_coverage(&data, b"main\n1\n1\n0\n");
+        let mut outcomes: Vec<_> = result
+            .branches
+            .iter()
+            .map(|b| (b.loc.line_start, b.true_count, b.false_count))
+            .collect();
+        outcomes.sort_unstable();
+        assert_eq!(outcomes, [(2, None, Some(0)), (3, Some(0), None)]);
     }
 
     /// Clang emits a skipped region for an #if 0 block inside an instrumented function.

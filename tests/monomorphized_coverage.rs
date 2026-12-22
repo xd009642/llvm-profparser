@@ -73,8 +73,7 @@ fn llvm_tool(sysroot: &Path, host: &str, name: &str) -> PathBuf {
     path
 }
 
-#[test]
-fn monomorphized_functions_get_scoped_coverage() {
+fn run_sample(source: &str, flags: &[&str]) -> (TempDir, PathBuf, PathBuf, PathBuf) {
     let dir = TempDir(std::env::temp_dir().join(format!(
         "llvm-profparser-monomorphized-coverage-test-{}-{}",
         std::process::id(),
@@ -89,7 +88,7 @@ fn monomorphized_functions_get_scoped_coverage() {
     let profdata = temp_dir.join("prog.profdata");
 
     // drop the newline after `r#"` before writing to a file
-    std::fs::write(&src, SAMPLE_SOURCE.trim_start_matches('\n')).unwrap();
+    std::fs::write(&src, source.trim_start_matches('\n')).expect("write sample source");
 
     let host = rustc_host_triple();
     let sysroot = rustc_sysroot();
@@ -98,6 +97,7 @@ fn monomorphized_functions_get_scoped_coverage() {
     let status = Command::new("rustc")
         .args(["--edition", "2024", "-C", "instrument-coverage", "-g", "-o"])
         .arg(&bin)
+        .args(flags)
         .arg(&src)
         .status()
         .expect("failed to run rustc");
@@ -123,6 +123,12 @@ fn monomorphized_functions_get_scoped_coverage() {
         "llvm-profdata failed to merge the profile"
     );
 
+    (dir, bin, profraw, profdata)
+}
+
+#[test]
+fn monomorphized_functions_get_scoped_coverage() {
+    let (_dir, bin, _, profdata) = run_sample(SAMPLE_SOURCE, &[]);
     let profile = llvm_profparser::parse(&profdata).expect("failed to parse the merged profdata");
     let objects = vec![bin.clone()];
     let mapping =
@@ -223,4 +229,87 @@ fn monomorphized_functions_get_scoped_coverage() {
         "thing_u32 never executes the true-branch; scoping to it must not borrow \
          thing_u8's hits on that line"
     );
+}
+
+/// Short-circuit operands share a line, and both instantiations share their spans.
+/// Compare the full set of outcomes even when the second operand never runs.
+#[test]
+#[ignore = "requires nightly rustc with -Zcoverage-options=branch and llvm-tools"]
+fn branches_match_llvm_cov_export() {
+    let source = r#"
+#[inline(never)]
+fn check<T: Into<i32>>(a: T, b: i32) -> i32 {
+    if a.into() > 0 && b > 2 { 2 } else { 3 }
+}
+
+fn main() {
+    check(1u8, 3);
+    check(1u8, 2);
+    check(-1i16, 1);
+    check(2u8, 2);
+}
+"#;
+    let (_dir, bin, profraw, profdata) = run_sample(source, &["-Zcoverage-options=branch"]);
+    let output = Command::new(llvm_tool(
+        &rustc_sysroot(),
+        &rustc_host_triple(),
+        "llvm-cov",
+    ))
+    .arg("export")
+    .arg(&bin)
+    .arg("--instr-profile")
+    .arg(&profdata)
+    .output()
+    .expect("run llvm-cov export");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let export: serde_json::Value = serde_json::from_slice(&output.stdout).expect("llvm-cov JSON");
+    let mut expected = Vec::new();
+    for function in export["data"][0]["functions"]
+        .as_array()
+        .expect("functions")
+    {
+        let name =
+            llvm_profparser::strip_crate_hashes(function["name"].as_str().expect("function name"));
+        for branch in function["branches"].as_array().expect("branch list") {
+            // LLVM exports the source range and both counts before the file IDs and kind.
+            let fields: [usize; 6] =
+                std::array::from_fn(|i| branch[i].as_u64().expect("branch field") as usize);
+            expected.push((name.clone(), fields));
+        }
+    }
+    assert!(!expected.is_empty(), "fixture must contain branch regions");
+    expected.sort_unstable();
+
+    let objects = [bin.clone(), bin];
+    for path in [profraw, profdata] {
+        let profile = llvm_profparser::parse(&path).expect("parse sample profile");
+        let report = CoverageMapping::new(&objects, &profile, false)
+            .expect("sample mapping")
+            .generate_report()
+            .expect("sample report");
+        let mut actual = Vec::new();
+        for (file, result) in report.files {
+            for branch in result.branches {
+                assert!(file.ends_with("sample.rs"));
+                let loc = branch.loc;
+                actual.push((
+                    branch.function_name,
+                    [
+                        loc.line_start,
+                        loc.column_start,
+                        loc.line_end,
+                        loc.column_end,
+                        branch.true_count.expect("runtime true outcome"),
+                        branch.false_count.expect("runtime false outcome"),
+                    ],
+                ));
+            }
+        }
+        actual.sort_unstable();
+        assert_eq!(actual, expected, "{}", path.display());
+    }
 }
