@@ -17,7 +17,7 @@ use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 /// Stores the instrumentation profile and information from the coverage mapping sections in the
 /// object files in order to construct a coverage report. Inspired, from the LLVM implementation
@@ -158,24 +158,14 @@ impl<'a> CoverageMapping<'a> {
         })
     }
 
-    /// All counters of type `CounterKind::ProfileInstrumentation` can be used in function regions
-    /// other than their own (particulary for functions which are only called from one location).
-    /// This gathers them all to use as a base list of counters.
-    pub(crate) fn get_simple_counters(&self, func: &FunctionRecordV3) -> FxHashMap<Counter, i64> {
-        let mut result = FxHashMap::default();
-        result.insert(Counter::default(), 0);
-        let record = self
-            .profile
-            .find_record_by_hashes(func.header.name_hash, func.header.fn_hash);
-        if let Some(func_record) = record.as_ref() {
-            result.reserve(func_record.record.counts.len());
-            for (id, count) in func_record.record.counts.iter().enumerate() {
-                result.insert(Counter::instrumentation(id as u64), *count as i64);
-            }
-        }
-        result
+    fn function_counts(&self, func: &FunctionRecordV3) -> Option<&[u64]> {
+        self.profile
+            .find_record_by_hashes(func.header.name_hash, func.header.fn_hash)
+            .map(|record| record.record.counts.as_slice())
     }
 
+    /// Unused functions absent from a sparse profile get zero hits. If a matching
+    /// record lacks a required counter, warn and skip that function's mapping.
     pub fn generate_subreport<P>(&self, mut predicate: P) -> Result<CoverageReport>
     where
         P: FnMut(&[PathBuf]) -> bool,
@@ -198,7 +188,8 @@ impl<'a> CoverageMapping<'a> {
                 }) else {
                     continue;
                 };
-                if !seen_functions.insert(function_mapping_key(func, paths)) {
+                let key = function_mapping_key(func, paths);
+                if seen_functions.contains(&key) {
                     continue;
                 }
 
@@ -208,12 +199,13 @@ impl<'a> CoverageMapping<'a> {
                     .map(String::as_str)
                     .unwrap_or("");
 
-                report.insert_function(
-                    paths,
-                    function_name,
-                    func,
-                    self.get_simple_counters(func),
-                )?;
+                match report.insert_function(paths, function_name, func, self.function_counts(func))
+                {
+                    Ok(()) => {
+                        seen_functions.insert(key);
+                    }
+                    Err(err) => warn!("skipping function {function_name}: {err}"),
+                }
             }
         }
         Ok(report)
@@ -242,12 +234,45 @@ impl CoverageReport {
         paths: &[PathBuf],
         function_name: &str,
         func: &FunctionRecordV3,
-        mut counters: FxHashMap<Counter, i64>,
+        counts: Option<&[u64]>,
     ) -> Result<()> {
-        // Either outcome can depend on an expression, including one used only
-        // by a false counter. Resolve both before emitting each region once.
-        evaluate_expressions(&func.expressions, &mut counters)?;
-        let count = |counter: Counter| counters.get(&counter).copied().unwrap_or_default() as usize;
+        // Optimisation can change the counter layout without changing the function
+        // hash. Check the whole mapping before adding even the first region.
+        if let Some(counts) = counts {
+            let operands = func.expressions.iter().flat_map(|e| [e.lhs, e.rhs]);
+            let regions = func.regions.iter().flat_map(|r| [r.count, r.false_count]);
+            if let Some(counter) = operands
+                .chain(regions)
+                .find(|c| c.is_instrumentation() && c.id >= counts.len() as u64)
+            {
+                anyhow::bail!(
+                    "counter #{} missing from profile with {} counters",
+                    counter.id,
+                    counts.len()
+                );
+            }
+        }
+
+        // Keep intermediate differences signed even for full-width profile counters.
+        let value = |counter: Counter, expressions: &[i128]| match counter.kind {
+            CounterType::Zero => 0,
+            // Sparse profiles omit unused functions entirely.
+            CounterType::ProfileInstrumentation => {
+                counts.map_or(0, |c| i128::from(c[counter.id as usize]))
+            }
+            CounterType::Expression(_) => expressions[counter.id as usize],
+        };
+        let mut expressions = vec![0; func.expressions.len()];
+        visit_expressions(&func.expressions, |index, expr| {
+            let lhs = value(expr.lhs, &expressions);
+            let rhs = value(expr.rhs, &expressions);
+            expressions[index] = match expr.kind {
+                ExprKind::Subtract => lhs.saturating_sub(rhs),
+                ExprKind::Add => lhs.saturating_add(rhs),
+            };
+        })
+        .expect("expression graph validated during parsing");
+        let count = |counter| value(counter, &expressions) as u64;
         for region in &func.regions {
             let result = self.files.entry(paths[region.file_id].clone()).or_default();
             if matches!(region.kind, RegionKind::Branch | RegionKind::MCDCBranch) {
@@ -262,48 +287,56 @@ impl CoverageReport {
                     false_count: (!region.false_count.is_zero()).then(|| count(region.false_count)),
                 });
             } else {
-                result.insert(function_name, region.loc.clone(), count(region.count));
+                result.insert(
+                    function_name,
+                    region.loc.clone(),
+                    count(region.count) as usize,
+                );
             }
         }
         Ok(())
     }
 }
 
-fn evaluate_expressions(
+/// Visit dependencies first without recursing on the depth of an object's expression graph.
+fn visit_expressions(
     expressions: &[Expression],
-    counters: &mut FxHashMap<Counter, i64>,
+    mut visit: impl FnMut(usize, &Expression),
 ) -> Result<()> {
-    // Expressions can refer to earlier or later entries. Only missing
-    // instrumentation counters (e.g. in an unused function) count as zero.
-    let mut pending: Vec<_> = expressions.iter().enumerate().rev().collect();
-    while !pending.is_empty() {
-        let before = pending.len();
-        pending.retain(|&(index, expr)| {
-            let operand = |counter: Counter| match counters.get(&counter) {
-                Some(&value) => Some(value),
-                None if counter.is_instrumentation() => Some(0),
-                None => None,
-            };
-            let (Some(lhs), Some(rhs)) = (operand(expr.lhs), operand(expr.rhs)) else {
-                return true;
-            };
-            let value = match expr.kind {
-                ExprKind::Subtract => lhs.saturating_sub(rhs),
-                ExprKind::Add => lhs.saturating_add(rhs),
-            };
-            counters.insert(
-                Counter {
-                    kind: CounterType::Expression(expr.kind),
-                    id: index as u64,
-                },
-                value,
-            );
-            false
-        });
-        anyhow::ensure!(
-            pending.len() < before,
-            "unresolved coverage counter expressions"
-        );
+    #[derive(Clone, Copy)]
+    enum State {
+        Unseen,
+        Visiting,
+        Done,
+    }
+    let mut states = vec![State::Unseen; expressions.len()];
+    let mut stack = Vec::new();
+    for root in 0..expressions.len() {
+        if matches!(states[root], State::Done) {
+            continue;
+        }
+        stack.push(root);
+        'resolve: while let Some(&index) = stack.last() {
+            let expr = &expressions[index];
+            states[index] = State::Visiting;
+            for counter in [expr.lhs, expr.rhs] {
+                if !counter.is_expression() {
+                    continue;
+                }
+                let id = counter.id as usize;
+                match states[id] {
+                    State::Visiting => anyhow::bail!("cyclic coverage expression #{id}"),
+                    State::Unseen => {
+                        stack.push(id);
+                        continue 'resolve;
+                    }
+                    State::Done => {}
+                }
+            }
+            visit(index, expr);
+            states[index] = State::Done;
+            stack.pop();
+        }
     }
     Ok(())
 }
@@ -434,6 +467,10 @@ fn parse_function_mapping(
 
     let (_, regions) = parse_mapping_regions(data, &filename_indices, &mut expressions)
         .map_err(|_| anyhow::anyhow!("invalid coverage mapping regions"))?;
+
+    // Reject cycles before any function from this object can affect the report
+    // or suppress a valid duplicate from a later object.
+    visit_expressions(&expressions, |_, _| {})?;
 
     // TODO: Propagate counters from the first region of each expanded file to its
     // expansion region. Nested expansions may require multiple passes.
@@ -761,6 +798,10 @@ mod tests {
         ];
         let functions = parse(&valid).expect("valid forward reference");
         assert_eq!(functions[0].expressions[1].kind, ExprKind::Add);
+        // Both references are in bounds, but neither expression can be evaluated.
+        let mut cyclic = valid;
+        cyclic[5] = 3;
+        assert!(parse(&cyclic).is_err());
         assert!(parse(&[1, 1, 0, 1, 3, 1, 16, 0, 33]).is_err());
         assert!(parse(&[1, 1, 1, 7, 1, 1, 3, 1, 16, 0, 33]).is_err());
         assert!(parse(&[1, 1, 0, 1, 32, 1, 3, 1, 16, 0, 33]).is_err());
@@ -998,7 +1039,7 @@ mod tests {
         }
     }
 
-    fn function_coverage(data: &[u8], profile: &[u8]) -> CoverageResult {
+    fn function_coverage(data: &[u8], profile: &[u8]) -> Result<CoverageResult> {
         let paths = [PathBuf::from("b.c")];
         let header = FunctionRecordHeader {
             name_hash: compute_hash("main"),
@@ -1011,9 +1052,37 @@ mod tests {
         let mapping = CoverageMapping::new(&[], &profile, false).expect("valid profile");
         let mut report = CoverageReport::default();
         report
-            .insert_function(&paths, "main", &func, mapping.get_simple_counters(&func))
-            .expect("valid mapping");
-        report.files.remove(&paths[0]).expect("mapped source file")
+            .insert_function(&paths, "main", &func, mapping.function_counts(&func))
+            .inspect_err(|_| assert!(report.files.is_empty(), "partial function coverage"))?;
+        Ok(report.files.remove(&paths[0]).expect("mapped source file"))
+    }
+
+    /// A sparse profile may omit an unused function. A matching record with
+    /// fewer counters than the mapping needs is incompatible with that build.
+    #[test]
+    fn missing_record_and_short_record_are_distinct() {
+        for data in [
+            // A valid code region precedes a branch whose false counter is missing.
+            &[1, 0, 0, 2, 1, 1, 1, 0, 8, 32, 1, 5, 0, 4, 0, 5][..],
+            // Only the expression for the false outcome references #1.
+            &[1, 0, 1, 1, 5, 1, 32, 1, 2, 1, 4, 0, 5],
+        ] {
+            assert!(function_coverage(data, b"main\n1\n1\n1\n").is_err());
+            let unused = function_coverage(data, b"other\n1\n1\n1\n").expect("unused function");
+            assert_eq!(unused.branches[0].true_count, Some(0));
+            assert_eq!(unused.branches[0].false_count, Some(0));
+        }
+    }
+
+    /// Direct and computed outcomes can both exceed the pointer width on i686.
+    #[test]
+    fn branch_counts_preserve_64_bits() {
+        let data = [1, 0, 1, 1, 5, 1, 32, 5, 2, 1, 4, 0, 5]; // #1 and #0 - #1
+        let result = function_coverage(&data, b"main\n1\n2\n9223372036854775808\n4294967296\n")
+            .expect("mapped branch");
+        let branch = &result.branches[0];
+        assert_eq!(branch.true_count, Some(1 << 32));
+        assert_eq!(branch.false_count, Some((1 << 63) - (1 << 32)));
     }
 
     /// Clang maps both the condition and its branch outcomes to the same source span.
@@ -1031,7 +1100,8 @@ mod tests {
                 &[5, 1, 5, 0, 13], // true arm at 3:5..3:13
             ]
             .concat();
-            let result = function_coverage(&bytes, b"main\n1\n2\n10\n3\n");
+            let result =
+                function_coverage(&bytes, b"main\n1\n2\n10\n3\n").expect("mapped function");
             let condition = SourceLocation {
                 line_start: 2,
                 column_start: 7,
@@ -1070,7 +1140,7 @@ mod tests {
             32, 5, 2, 2, 7, 0, 8, // #1 true, e0 false
             32, 6, 9, 0, 12, 0, 13, // e1 true, #2 false
         ];
-        let result = function_coverage(&data, b"main\n1\n3\n10\n3\n2\n");
+        let result = function_coverage(&data, b"main\n1\n3\n10\n3\n2\n").expect("mapped function");
         let mut outcomes: Vec<_> = result
             .branches
             .iter()
@@ -1091,7 +1161,7 @@ mod tests {
             32, 0, 1, 1, 1, 0, 2, // true folded
             32, 1, 0, 1, 1, 0, 2, // false folded
         ];
-        let result = function_coverage(&data, b"main\n1\n1\n0\n");
+        let result = function_coverage(&data, b"main\n1\n1\n0\n").expect("mapped function");
         let mut outcomes: Vec<_> = result
             .branches
             .iter()
@@ -1189,10 +1259,7 @@ mod tests {
                 expressions: vec![],
             };
             assert_eq!(
-                mapping
-                    .get_simple_counters(&function)
-                    .get(&Counter::instrumentation(0))
-                    .copied(),
+                mapping.function_counts(&function).map(|counts| counts[0]),
                 expected
             );
         }

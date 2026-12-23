@@ -18,8 +18,8 @@ pub struct BranchRegion {
     pub loc: SourceLocation,
     /// Compiled name normalized as in [`CoverageResult::hits_by_function`].
     pub function_name: String,
-    pub true_count: Option<usize>,
-    pub false_count: Option<usize>,
+    pub true_count: Option<u64>,
+    pub false_count: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]

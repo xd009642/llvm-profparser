@@ -276,8 +276,8 @@ fn main() {
             llvm_profparser::strip_crate_hashes(function["name"].as_str().expect("function name"));
         for branch in function["branches"].as_array().expect("branch list") {
             // LLVM exports the source range and both counts before the file IDs and kind.
-            let fields: [usize; 6] =
-                std::array::from_fn(|i| branch[i].as_u64().expect("branch field") as usize);
+            let fields: [u64; 6] =
+                std::array::from_fn(|i| branch[i].as_u64().expect("branch field"));
             expected.push((name.clone(), fields));
         }
     }
@@ -299,10 +299,10 @@ fn main() {
                 actual.push((
                     branch.function_name,
                     [
-                        loc.line_start,
-                        loc.column_start,
-                        loc.line_end,
-                        loc.column_end,
+                        loc.line_start as u64,
+                        loc.column_start as u64,
+                        loc.line_end as u64,
+                        loc.column_end as u64,
                         branch.true_count.expect("runtime true outcome"),
                         branch.false_count.expect("runtime false outcome"),
                     ],
