@@ -10,12 +10,26 @@ pub struct CoverageReport {
     pub files: BTreeMap<PathBuf, CoverageResult>,
 }
 
+/// One condition in an ordinary or MC/DC branch region.
+/// A constant-folded outcome has no counter (`None`). An instrumented
+/// outcome that was never taken has a count of `Some(0)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchRegion {
+    pub loc: SourceLocation,
+    /// Compiled name normalized as in [`CoverageResult::hits_by_function`].
+    pub function_name: String,
+    pub true_count: Option<u64>,
+    pub false_count: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CoverageResult {
     pub hits: BTreeMap<SourceLocation, usize>,
     /// key is a compiled function name with crate-disambiguator hashes
     /// stripped out
     pub hits_by_function: BTreeMap<String, BTreeMap<SourceLocation, usize>>,
+    /// Branches retain separate records even when instantiations share a source span.
+    pub branches: Vec<BranchRegion>,
 }
 
 /// Strips crate-disambiguator hashes from a v0-mangled name and updates
@@ -72,6 +86,7 @@ impl CoverageResult {
     }
 
     fn merge(&mut self, other: Self) {
+        self.branches.extend(other.branches);
         for (loc, count) in other.hits {
             add_hits(&mut self.hits, loc, count);
         }
@@ -308,6 +323,34 @@ mod tests {
             assert_eq!(result.hits_by_function["f"][&first], 8);
             assert_eq!(result.hits_by_function["g"][&second], 7);
         }
+    }
+
+    /// Remapping can put distinct functions at the same branch location.
+    #[test]
+    fn remapping_preserves_branches_at_shared_spans() {
+        let mut report = CoverageReport::default();
+        for (path, name, hits) in [("/a/lib.rs", "f", 3), ("/b/lib.rs", "g", 0)] {
+            report
+                .files
+                .entry(path.into())
+                .or_default()
+                .branches
+                .push(BranchRegion {
+                    loc: region((1, 3), (1, 9)),
+                    function_name: name.into(),
+                    true_count: Some(hits),
+                    false_count: Some(0),
+                });
+        }
+        report.apply_remapping(&"/a,/b".parse().expect("valid path pair"));
+
+        let branches = &report.files[&PathBuf::from("/b/lib.rs")].branches;
+        let mut counts: Vec<_> = branches
+            .iter()
+            .map(|b| (b.function_name.as_str(), b.true_count))
+            .collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [("f", Some(3)), ("g", Some(0))]);
     }
 
     /// A destination inside the source directory applies once to each original path.

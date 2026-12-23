@@ -37,6 +37,9 @@ jobs:
           # TODO: switch this to a published version after the next release
           cargo install --git https://github.com/rust-embedded/cargo-binutils/ --rev 7fc23414305df173dc46a5fa4b98ab2bcd3d21e1
           cargo test --all-features
+      - name: Compare branch coverage with llvm-cov
+        # The all-features profdata tests install this LLVM 23 nightly with llvm-tools.
+        run: cargo +nightly-2026-08-08 test --test monomorphized_coverage -- --ignored
       - name: check formatting
         run: cargo fmt -- --check
   windows:
