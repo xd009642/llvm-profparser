@@ -5,8 +5,10 @@ the equality to true and the inequality to false. Each function keeps its
 structural hash but drops a counter. Running the unoptimised mapping against
 the optimised profile therefore exercises two incompatible layouts.
 
-Keep only the three mapping and name sections from each executable. The raw
-profiles come from LLVM 23. Index their text exports with LLVM 20 so that
+Keep only the three mapping and name sections from each executable. Disable
+name compression because the Windows build of `llvm-cov` lacks zlib support
+for the function names and coverage filenames. The raw profiles come from
+LLVM 23. Index their text exports with LLVM 20 so that
 `llvm-cov` from Rust 1.90 can also read them.
 
 Run from this directory on x86-64 Linux with the `llvm-tools-preview`
@@ -23,6 +25,7 @@ for mode in unoptimized optimized; do
     level=0
     if [ "$mode" = optimized ]; then level=3; fi
     rustc +"$nightly" --edition 2024 -C instrument-coverage -Zcoverage-options=branch \
+        -C llvm-args=--enable-name-compression=false \
         -C opt-level="$level" --remap-path-prefix="$PWD"=/fixture sample.rs -o "$work/sample"
     LLVM_PROFILE_FILE="$PWD/$mode.profraw" "$work/sample"
     "$tools/llvm-objcopy" --dump-section=__llvm_prf_names="$work/names" \

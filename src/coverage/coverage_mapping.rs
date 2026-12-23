@@ -164,8 +164,8 @@ impl<'a> CoverageMapping<'a> {
             .map(|record| record.record.counts.as_slice())
     }
 
-    /// Unused functions absent from a sparse profile get zero hits. If a matching
-    /// record lacks a required counter, warn and skip that function's mapping.
+    /// Unused functions absent from a sparse profile get zero hits. Warn and skip
+    /// mappings with a mismatched structural hash or a missing counter.
     pub fn generate_subreport<P>(&self, mut predicate: P) -> Result<CoverageReport>
     where
         P: FnMut(&[PathBuf]) -> bool,
@@ -199,8 +199,7 @@ impl<'a> CoverageMapping<'a> {
                     .map(String::as_str)
                     .unwrap_or("");
 
-                match report.insert_function(paths, function_name, func, self.function_counts(func))
-                {
+                match self.insert_function(&mut report, paths, function_name, func) {
                     Ok(()) => {
                         seen_functions.insert(key);
                     }
@@ -226,16 +225,15 @@ impl<'a> CoverageMapping<'a> {
                 result => Some(result.with_context(|| format!("reading {}", object.display()))),
             })
     }
-}
 
-impl CoverageReport {
     fn insert_function(
-        &mut self,
+        &self,
+        report: &mut CoverageReport,
         paths: &[PathBuf],
         function_name: &str,
         func: &FunctionRecordV3,
-        counts: Option<&[u64]>,
     ) -> Result<()> {
+        let counts = self.function_counts(func);
         // Optimisation can change the counter layout without changing the function
         // hash. Check the whole mapping before adding even the first region.
         if let Some(counts) = counts {
@@ -251,6 +249,15 @@ impl CoverageReport {
                     counts.len()
                 );
             }
+        } else if self
+            .profile
+            .find_record_by_hash(func.header.name_hash)
+            .is_some()
+        {
+            anyhow::bail!(
+                "no profile record matches function hash {:#x}",
+                func.header.fn_hash
+            );
         }
 
         // Keep intermediate differences signed even for full-width profile counters.
@@ -274,7 +281,10 @@ impl CoverageReport {
         .expect("expression graph validated during parsing");
         let count = |counter| value(counter, &expressions) as u64;
         for region in &func.regions {
-            let result = self.files.entry(paths[region.file_id].clone()).or_default();
+            let result = report
+                .files
+                .entry(paths[region.file_id].clone())
+                .or_default();
             if matches!(region.kind, RegionKind::Branch | RegionKind::MCDCBranch) {
                 // llvm-cov export omits branches with both outcomes folded.
                 if region.count.is_zero() && region.false_count.is_zero() {
@@ -1051,16 +1061,16 @@ mod tests {
         let profile = crate::parse_bytes(profile).expect("valid counters");
         let mapping = CoverageMapping::new(&[], &profile, false).expect("valid profile");
         let mut report = CoverageReport::default();
-        report
-            .insert_function(&paths, "main", &func, mapping.function_counts(&func))
+        mapping
+            .insert_function(&mut report, &paths, "main", &func)
             .inspect_err(|_| assert!(report.files.is_empty(), "partial function coverage"))?;
         Ok(report.files.remove(&paths[0]).expect("mapped source file"))
     }
 
-    /// A sparse profile may omit an unused function. A matching record with
-    /// fewer counters than the mapping needs is incompatible with that build.
+    /// Only an absent function gets zero hits. A different structural hash or
+    /// a short counter list means the profile came from an incompatible build.
     #[test]
-    fn missing_record_and_short_record_are_distinct() {
+    fn missing_and_incompatible_records_are_distinct() {
         for data in [
             // A valid code region precedes a branch whose false counter is missing.
             &[1, 0, 0, 2, 1, 1, 1, 0, 8, 32, 1, 5, 0, 4, 0, 5][..],
@@ -1068,6 +1078,7 @@ mod tests {
             &[1, 0, 1, 1, 5, 1, 32, 1, 2, 1, 4, 0, 5],
         ] {
             assert!(function_coverage(data, b"main\n1\n1\n1\n").is_err());
+            assert!(function_coverage(data, b"main\n2\n2\n3\n1\n").is_err());
             let unused = function_coverage(data, b"other\n1\n1\n1\n").expect("unused function");
             assert_eq!(unused.branches[0].true_count, Some(0));
             assert_eq!(unused.branches[0].false_count, Some(0));
