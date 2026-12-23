@@ -250,66 +250,159 @@ fn main() {
 }
 "#;
     let (_dir, bin, profraw, profdata) = run_sample(source, &["-Zcoverage-options=branch"]);
-    let output = Command::new(llvm_tool(
+    let objects = [bin.clone(), bin];
+    let branches = compare_with_llvm_cov(&objects, &profraw, &profdata, &[]);
+    assert!(branches > 0, "fixture must contain branch regions");
+}
+
+/// Optimisation folds opposite sides of two conditions without changing their
+/// function hashes. A short profile must skip both incompatible mappings, while
+/// still reporting main and accepting a compatible copy in either object order.
+#[test]
+fn optimized_counter_layouts_match_llvm_cov() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/cov/branch-layout");
+    let unoptimized = dir.join("unoptimized.o");
+    let optimized = dir.join("optimized.o");
+    let compare = |objects: &[PathBuf], profile: &str, folded: &[_]| {
+        compare_with_llvm_cov(
+            objects,
+            &dir.join(format!("{profile}.profraw")),
+            &dir.join(format!("{profile}.profdata")),
+            folded,
+        )
+    };
+
+    // llvm-cov show --show-branches=count distinguishes these from untaken sides.
+    let folded = [(3, 13, "false"), (8, 13, "true")];
+    let original = std::slice::from_ref(&unoptimized);
+    let folded_object = std::slice::from_ref(&optimized);
+    assert_eq!(compare(original, "unoptimized", &[]), 4);
+    assert_eq!(compare(folded_object, "optimized", &folded), 4);
+
+    // Extra counters are harmless, but a missing counter invalidates its function.
+    assert_eq!(compare(folded_object, "unoptimized", &folded), 4);
+    assert_eq!(compare(original, "optimized", &[]), 0);
+
+    let mut objects = [unoptimized, optimized];
+    assert_eq!(compare(&objects, "optimized", &folded), 4);
+    objects.reverse();
+    assert_eq!(compare(&objects, "optimized", &folded), 4);
+}
+
+fn llvm_cov_export(objects: &[PathBuf], profdata: &Path) -> serde_json::Value {
+    let mut command = Command::new(llvm_tool(
         &rustc_sysroot(),
         &rustc_host_triple(),
         "llvm-cov",
-    ))
-    .arg("export")
-    .arg(&bin)
-    .arg("--instr-profile")
-    .arg(&profdata)
-    .output()
-    .expect("run llvm-cov export");
+    ));
+    command.arg("export").arg(&objects[0]);
+    for object in &objects[1..] {
+        command.arg("--object").arg(object);
+    }
+    let output = command
+        .arg("--instr-profile")
+        .arg(profdata)
+        .output()
+        .expect("run llvm-cov export");
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let export: serde_json::Value = serde_json::from_slice(&output.stdout).expect("llvm-cov JSON");
-    let mut expected = Vec::new();
+    serde_json::from_slice(&output.stdout).expect("llvm-cov JSON")
+}
+
+fn compare_with_llvm_cov(
+    objects: &[PathBuf],
+    profraw: &Path,
+    profdata: &Path,
+    folded: &[(usize, usize, &str)],
+) -> usize {
+    let export = llvm_cov_export(objects, profdata);
+    let mut expected_regions = Vec::new();
+    let mut expected_branches = Vec::new();
     for function in export["data"][0]["functions"]
         .as_array()
         .expect("functions")
     {
         let name =
             llvm_profparser::strip_crate_hashes(function["name"].as_str().expect("function name"));
+        // Both lists start with the source span, followed by one or two counts.
+        for region in function["regions"].as_array().expect("region list") {
+            let fields: [u64; 5] =
+                std::array::from_fn(|i| region[i].as_u64().expect("region field"));
+            expected_regions.push((name.clone(), fields));
+        }
         for branch in function["branches"].as_array().expect("branch list") {
-            // LLVM exports the source range and both counts before the file IDs and kind.
             let fields: [u64; 6] =
                 std::array::from_fn(|i| branch[i].as_u64().expect("branch field"));
-            expected.push((name.clone(), fields));
+            expected_branches.push((name.clone(), fields));
         }
     }
-    assert!(!expected.is_empty(), "fixture must contain branch regions");
-    expected.sort_unstable();
+    assert!(
+        !expected_regions.is_empty(),
+        "fixture must retain code regions"
+    );
+    expected_regions.sort_unstable();
+    expected_branches.sort_unstable();
 
-    let objects = [bin.clone(), bin];
     for path in [profraw, profdata] {
-        let profile = llvm_profparser::parse(&path).expect("parse sample profile");
-        let report = CoverageMapping::new(&objects, &profile, false)
+        let profile = llvm_profparser::parse(path).expect("parse sample profile");
+        let report = CoverageMapping::new(objects, &profile, false)
             .expect("sample mapping")
             .generate_report()
             .expect("sample report");
-        let mut actual = Vec::new();
+        let mut regions = Vec::new();
+        let mut branches = Vec::new();
+        let mut folded_sides = Vec::new();
         for (file, result) in report.files {
+            assert!(file.ends_with("sample.rs"));
+            for (name, hits) in result.hits_by_function {
+                for (loc, count) in hits {
+                    regions.push((
+                        name.clone(),
+                        [
+                            loc.line_start as u64,
+                            loc.column_start as u64,
+                            loc.line_end as u64,
+                            loc.column_end as u64,
+                            count as u64,
+                        ],
+                    ));
+                }
+            }
             for branch in result.branches {
-                assert!(file.ends_with("sample.rs"));
                 let loc = branch.loc;
-                actual.push((
+                // JSON encodes folded outcomes as zero. Check their identity separately.
+                for (side, count) in [("true", branch.true_count), ("false", branch.false_count)] {
+                    if count.is_none() {
+                        folded_sides.push((loc.line_start, loc.column_start, side));
+                    }
+                }
+                branches.push((
                     branch.function_name,
                     [
                         loc.line_start as u64,
                         loc.column_start as u64,
                         loc.line_end as u64,
                         loc.column_end as u64,
-                        branch.true_count.expect("runtime true outcome"),
-                        branch.false_count.expect("runtime false outcome"),
+                        branch.true_count.unwrap_or_default(),
+                        branch.false_count.unwrap_or_default(),
                     ],
                 ));
             }
         }
-        actual.sort_unstable();
-        assert_eq!(actual, expected, "{}", path.display());
+        regions.sort_unstable();
+        branches.sort_unstable();
+        folded_sides.sort_unstable();
+        assert_eq!(
+            branches,
+            expected_branches,
+            "{} {objects:?}",
+            path.display()
+        );
+        assert_eq!(folded_sides, folded, "{} {objects:?}", path.display());
+        assert_eq!(regions, expected_regions, "{} {objects:?}", path.display());
     }
+    expected_branches.len()
 }
