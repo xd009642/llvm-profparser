@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Added branch statistics to the report output
 
+### Changed
+- Raise the minimum supported Rust version to 1.91.0.
+
 ## [0.16.1]
 ### Fixed
 - Parse Windows ARM raw profiles with padded function names.

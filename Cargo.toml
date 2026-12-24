@@ -10,7 +10,7 @@ license = "Apache-2.0"
 categories = ["encoding"]
 keywords = ["coverage", "llvm"]
 exclude = ["tests/*", ".github/*", "benches/*"]
-rust-version = "1.80.0"
+rust-version = "1.91.0"
 
 [features]
 default = ["cli", "__llvm_20"]
@@ -36,30 +36,29 @@ __llvm_22 = []
 __llvm_23 = []
 
 [dependencies]
-anyhow = "1.0.65"
-flate2 = "1.0"
-indexmap = "~1.8"
-leb128 = "0.2.4"
+anyhow = "1.0.105"
+flate2 = "1.1.11"
+indexmap = "2.15.0"
+leb128 = "0.2.7"
 md5 = "0.8"
 nom = "8.0.0"
 nom-language = "0.1.0"
-object = "0.39"
-rustc-hash = "2.1"
-clap = { version = "4", features = ["derive"], optional = true }
-thiserror = "1.0.30"
-tracing = "0.1.37"
-tracing-subscriber = { version = "0.3.16", optional = true }
+object = "0.41.1"
+rustc-hash = "2.1.5"
+clap = { version = "4.6.10", features = ["derive"], optional = true }
+thiserror = "2.0.24"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", optional = true }
 
 [dev-dependencies]
-assert_cmd = "2"
-cargo_metadata = "0.14.2"
-cfg-if = "1.0.0"
-criterion = { version = "0.3.5", features = ["html_reports"] }
-pretty_assertions = "0.7"
-regex = "1.5.6"
-serde = { version = "1.0.165", features = ["derive"] }
-serde_json = "1"
-serde_yaml = "0.9.22"
+assert_cmd = "2.2.2"
+cargo_metadata = "0.23.1"
+criterion = { version = "0.8.2", features = ["html_reports"] }
+pretty_assertions = "1.4.1"
+regex = "1.13.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serde_yaml_ng = "0.10.0"
 
 [[bin]]
 name = "profparser"

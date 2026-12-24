@@ -1,6 +1,7 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
 use llvm_profparser::*;
 use std::fs;
+use std::hint::black_box;
 
 pub fn tokio_rt_profraw(c: &mut Criterion) {
     let data = fs::read("./benches/data/tokio-rt.profraw").unwrap();

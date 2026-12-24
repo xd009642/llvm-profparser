@@ -1,5 +1,6 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
 use llvm_profparser::*;
+use std::hint::black_box;
 
 pub fn merge_bench_profiles(c: &mut Criterion) {
     let files = vec![

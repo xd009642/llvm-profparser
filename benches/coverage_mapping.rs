@@ -1,6 +1,7 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
 use llvm_profparser::*;
 use std::fs;
+use std::hint::black_box;
 
 // This benchmark is a bit faffy as first you need to generate the binaries and profraws and pop
 // them in the appropriate folder structure. After that it will work as expected
