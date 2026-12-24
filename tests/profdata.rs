@@ -256,7 +256,8 @@ fn check_command(ext: &OsStr, llvm_version: u8) {
             .output()
             .expect("cargo not installed???");
 
-        let llvm_struct: Output = serde_yaml::from_slice(&llvm.stdout).unwrap();
+        let llvm_struct: Output =
+            serde_yaml_ng::from_slice(&llvm.stdout).expect("parse llvm-profdata output");
 
         if llvm.status.success() {
             println!("Checking {:?}", raw_file.file_name());
@@ -269,7 +270,8 @@ fn check_command(ext: &OsStr, llvm_version: u8) {
                 .expect("Failed to run profparser on file");
             println!("{}", String::from_utf8_lossy(&rust.stderr));
 
-            let mut rust_struct: Output = serde_yaml::from_slice(&rust.stdout).unwrap();
+            let mut rust_struct: Output =
+                serde_yaml_ng::from_slice(&rust.stdout).expect("parse profparser output");
             if let Some(level) = &mut rust_struct.instrumentation_level {
                 match (llvm_version, level.as_str()) {
                     (11, "IR  entry_first = 0") => *level = "IR".into(),
