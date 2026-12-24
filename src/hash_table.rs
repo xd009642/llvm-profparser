@@ -3,10 +3,12 @@ use indexmap::IndexMap;
 use nom::{
     bytes::complete::take,
     combinator::{map_res, verify},
-    error::{ErrorKind, ParseError, VerboseError, VerboseErrorKind},
+    error::{ErrorKind, ParseError},
     multi::count,
     number::complete::*,
+    Parser,
 };
+use nom_language::error::{VerboseError, VerboseErrorKind};
 use std::borrow::Cow;
 use std::convert::TryFrom;
 use std::mem::size_of;
@@ -24,7 +26,7 @@ pub(crate) struct HashTable(pub IndexMap<(u64, u64, Arc<str>), InstrProfRecord>)
 
 fn read_key_data_len(input: &[u8]) -> ParseResult<'_, KeyDataLen> {
     let (bytes, key_len) = le_u64(input)?;
-    let (bytes, data_len) = map_res(le_u64, usize::try_from)(bytes)?;
+    let (bytes, data_len) = map_res(le_u64, usize::try_from).parse(bytes)?;
     let res = KeyDataLen { key_len, data_len };
     Ok((bytes, res))
 }
@@ -43,7 +45,7 @@ fn read_key(input: &[u8], key_len: usize) -> ParseResult<'_, Cow<'_, str>> {
 
 fn read_record(version: u64, input: &[u8]) -> ParseResult<'_, (u64, InstrProfRecord)> {
     let (input, hash) = le_u64(input)?;
-    let (input, counts_len) = map_res(le_u64, usize::try_from)(input)?;
+    let (input, counts_len) = map_res(le_u64, usize::try_from).parse(input)?;
     if counts_len > input.len() / size_of::<u64>() {
         let errors = vec![(
             input,
@@ -51,22 +53,22 @@ fn read_record(version: u64, input: &[u8]) -> ParseResult<'_, (u64, InstrProfRec
         )];
         return Err(nom::Err::Failure(VerboseError { errors }));
     }
-    let (mut input, counts) = count(le_u64, counts_len)(input)?;
+    let (mut input, counts) = count(le_u64, counts_len).parse(input)?;
 
     if version >= 14 {
         // The bitmap and uniformity bits are packed byte arrays padded to word boundaries.
         for _ in 0..2 {
-            let (bytes, len) = map_res(le_u64, usize::try_from)(input)?;
+            let (bytes, len) = map_res(le_u64, usize::try_from).parse(input)?;
             (input, _) = take(len.div_ceil(8).saturating_mul(8))(bytes)?;
         }
     } else if version >= 11 {
         // Older bitmaps store each byte in a separate word.
-        let (bytes, len) = map_res(le_u64, usize::try_from)(input)?;
+        let (bytes, len) = map_res(le_u64, usize::try_from).parse(input)?;
         (input, _) = take(len.saturating_mul(8))(bytes)?;
     }
     if version >= 3 {
         // TotalSize includes the eight-byte value profile header, even with no value kinds.
-        let (_, total_size) = verify(le_u32, |size: &u32| *size >= 8)(input)?;
+        let (_, total_size) = verify(le_u32, |size: &u32| *size >= 8).parse(input)?;
         (input, _) = take(total_size as usize)(input)?;
     }
     Ok((input, (hash, InstrProfRecord { counts, data: None })))
@@ -80,11 +82,12 @@ impl HashTable {
     /// The record payload precedes the bucket index, whose offset is relative to `input`.
     pub(crate) fn parse(version: u64, input: &[u8], bucket_start: usize) -> ParseResult<'_, Self> {
         let (index, mut payload) = take(bucket_start)(input)?;
-        let (bytes, num_buckets) = map_res(le_u64, usize::try_from)(index)?;
+        let (bytes, num_buckets) = map_res(le_u64, usize::try_from).parse(index)?;
         debug!("Number of hashtable buckets: {}", num_buckets);
         // Each entry needs at least a name hash and two length fields.
         let max_entries = payload.len() / (3 * size_of::<u64>());
-        let (bytes, mut num_entries) = verify(le_u64, |n: &u64| *n <= max_entries as u64)(bytes)?;
+        let (bytes, mut num_entries) =
+            verify(le_u64, |n: &u64| *n <= max_entries as u64).parse(bytes)?;
         debug!("Number of entries: {}", num_entries);
         // A sequential scan does not use the offsets, but the full index must be present.
         take(num_buckets.saturating_mul(size_of::<u64>()))(bytes)?;
@@ -106,7 +109,7 @@ impl HashTable {
         mut num_entries: u64,
     ) -> ParseResult<'a, u64> {
         let (bytes, num_items_in_bucket) =
-            verify(le_u16, |items: &u16| u64::from(*items) <= num_entries)(input)?;
+            verify(le_u16, |items: &u16| u64::from(*items) <= num_entries).parse(input)?;
         debug!(
             "Number of items in bucket: {}, input remaining: {}",
             num_items_in_bucket,

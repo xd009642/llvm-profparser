@@ -1,16 +1,14 @@
 use crate::instrumentation_profile::types::*;
 use crate::instrumentation_profile::{InstrProfReader, ParseResult};
 use nom::branch::alt;
-use nom::bytes::complete::{tag, take_while1};
-use nom::character::{
-    complete::{line_ending, not_line_ending, one_of, u64 as decimal_u64},
-    is_hex_digit,
-};
-use nom::combinator::{eof, map_res};
-use nom::error::{ErrorKind, ParseError, VerboseError};
-use nom::multi::*;
+use nom::bytes::{is_a, tag, take_while1};
+use nom::character::complete::{line_ending, not_line_ending, u64 as decimal_u64};
+use nom::combinator::{eof, map_res, value};
+use nom::error::{ErrorKind, ParseError};
+use nom::multi::{many0, many0_count};
 use nom::sequence::*;
-use nom::*;
+use nom::{AsChar, Err, Parser};
+use nom_language::error::VerboseError;
 use std::io::Read;
 use std::sync::Arc;
 
@@ -41,7 +39,12 @@ fn check_tag(data: &[u8], tag: &[u8]) -> bool {
 }
 
 fn read_hexadecimal(input: &[u8]) -> ParseResult<'_, u64> {
-    preceded(alt((tag(b"0x"), tag(b"0X"))), take_while1(is_hex_digit))(input).map(|(b, v)| unsafe {
+    preceded(
+        alt((tag("0x"), tag("0X"))),
+        take_while1(AsChar::is_hex_digit),
+    )
+    .parse_complete(input)
+    .map(|(b, v)| unsafe {
         // We know this is okay because it's just the bytes that pass `is_hex_digit`
         (
             b,
@@ -56,40 +59,38 @@ fn valid_name_char(character: u8) -> bool {
     c.is_ascii() && c != '\n' && c != '\r'
 }
 
-fn strip_whitespace(s: &[u8]) -> ParseResult<'_, ()> {
-    one_of(&b" \n\r\t"[..])(s).map(|(b, _)| (b, ()))
-}
-
-fn strip_comments(s: &[u8]) -> ParseResult<'_, ()> {
-    delimited(tag(b"#"), not_line_ending, alt((line_ending, eof)))(s).map(|(b, _)| (b, ()))
-}
-
 fn skip_to_content(s: &[u8]) -> ParseResult<'_, ()> {
-    many0(alt((strip_whitespace, strip_comments)))(s).map(|(b, _)| (b, ()))
+    // Keep the alternatives inside many0_count so nom can skip constructing
+    // verbose errors each time it reaches the next token.
+    let whitespace = is_a(" \n\r\t");
+    let comment = delimited(tag("#"), not_line_ending, alt((line_ending, eof)));
+    value((), many0_count(alt((whitespace, comment)))).parse_complete(s)
 }
 
 fn parse_header_tags(s: &[u8]) -> ParseResult<'_, Vec<&[u8]>> {
     many0(delimited(
-        preceded(skip_to_content, tag(b":")),
+        preceded(skip_to_content, tag(":")),
         not_line_ending,
         alt((line_ending, eof)),
-    ))(s)
+    ))
+    .parse_complete(s)
 }
 
 fn read_line(s: &[u8]) -> ParseResult<'_, &[u8]> {
-    tuple((take_while1(valid_name_char), line_ending))(s).map(|(b, (v, _))| (b, v))
+    terminated(take_while1(valid_name_char), line_ending).parse_complete(s)
 }
 
 fn read_digit(s: &[u8]) -> ParseResult<'_, u64> {
     alt((
         terminated(decimal_u64, alt((line_ending, eof))),
         read_hexadecimal,
-    ))(s)
+    ))
+    .parse_complete(s)
 }
 
 fn indirect_value_site(s: &[u8]) -> ParseResult<'_, (&str, u64)> {
     // Internal-linkage targets can include a filename prefix such as "bar.cc:bar".
-    let (_, line) = map_res(not_line_ending, std::str::from_utf8)(s)?;
+    let (_, line) = map_res(not_line_ending, std::str::from_utf8).parse_complete(s)?;
     let separator = line
         .rfind(':')
         .ok_or_else(|| Err::Error(VerboseError::from_error_kind(s, ErrorKind::Tag)))?;
@@ -98,7 +99,7 @@ fn indirect_value_site(s: &[u8]) -> ParseResult<'_, (&str, u64)> {
 }
 
 fn memop_value_site(s: &[u8]) -> ParseResult<'_, (u64, u64)> {
-    separated_pair(decimal_u64, tag(":"), decimal_u64)(s)
+    separated_pair(decimal_u64, tag(":"), decimal_u64).parse_complete(s)
 }
 
 fn read_value_profile_data<'a>(
@@ -396,12 +397,16 @@ mod tests {
     #[test]
     fn content_strip() {
         let empty = b"\n";
-        let (bytes, _) = strip_whitespace(empty).unwrap();
+        let (bytes, _) = skip_to_content(empty).expect("whitespace");
         assert_eq!(bytes.len(), 0);
 
         let comment = b"# I am a comment\n";
-        let (bytes, _) = strip_comments(comment).unwrap();
+        let (bytes, _) = skip_to_content(comment).expect("comment");
         assert_eq!(bytes.len(), 0);
+
+        let mixed = b"\r\n# Counter Values:\r\n\nfoo\n";
+        let (bytes, _) = skip_to_content(mixed).expect("blank lines and comment");
+        assert_eq!(bytes, b"foo\n");
     }
 
     /// A later CRLF must not extend an LF comment across intervening records.

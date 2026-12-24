@@ -4,10 +4,9 @@ use core::hash::Hash;
 use nom::bytes::complete::take;
 use nom::combinator::{eof, verify};
 use nom::error::{ErrorKind, ParseError};
-use nom::lib::std::ops::RangeFrom;
 use nom::number::complete::{u16 as nom_u16, u32 as nom_u32, u64 as nom_u64};
 use nom::number::Endianness;
-use nom::{Err, InputIter, InputLength, Slice};
+use nom::{Err, Input, Parser};
 use rustc_hash::FxHashMap;
 use std::convert::TryInto;
 use std::fmt::{Debug, Display};
@@ -147,9 +146,11 @@ pub trait MemoryWidthExt:
 {
     const MAGIC: u64;
 
+    // Select a function pointer up front. nom's endian-aware parsers capture
+    // the byte order in a closure, which cannot be returned as a fn pointer.
     fn nom_parse_fn<I>(endianness: Endianness) -> fn(_: I) -> IResult<I, Self, VerboseError<I>>
     where
-        I: Slice<RangeFrom<usize>> + InputIter<Item = u8> + InputLength;
+        I: Input<Item = u8>;
 }
 
 impl MemoryWidthExt for u32 {
@@ -164,9 +165,13 @@ impl MemoryWidthExt for u32 {
 
     fn nom_parse_fn<I>(endianness: Endianness) -> fn(_: I) -> IResult<I, Self, VerboseError<I>>
     where
-        I: Slice<RangeFrom<usize>> + InputIter<Item = u8> + InputLength,
+        I: Input<Item = u8>,
     {
-        nom_u32(endianness)
+        match endianness {
+            Endianness::Big => nom::number::complete::be_u32,
+            Endianness::Little => nom::number::complete::le_u32,
+            Endianness::Native => |input| nom_u32(Endianness::Native)(input),
+        }
     }
 }
 impl MemoryWidthExt for u64 {
@@ -181,9 +186,13 @@ impl MemoryWidthExt for u64 {
 
     fn nom_parse_fn<I>(endianness: Endianness) -> fn(_: I) -> IResult<I, Self, VerboseError<I>>
     where
-        I: Slice<RangeFrom<usize>> + InputIter<Item = u8> + InputLength,
+        I: Input<Item = u8>,
     {
-        nom_u64(endianness)
+        match endianness {
+            Endianness::Big => nom::number::complete::be_u64,
+            Endianness::Little => nom::number::complete::le_u64,
+            Endianness::Native => |input| nom_u64(Endianness::Native)(input),
+        }
     }
 }
 
@@ -256,18 +265,18 @@ where
 
         // TotalSize includes the header. Bound all reads to this function's block.
         let endian = header.endianness;
-        let (bytes, size) = verify(nom_u32(endian), |&size| size >= 8)(bytes)?;
+        let (bytes, size) = verify(nom_u32(endian), |&size| size >= 8).parse(bytes)?;
         let (rest, block) = take((size - 4) as usize)(bytes)?;
         let kinds = remaining_sites.iter().filter(|&&n| n != 0).count();
-        let (mut input, _) = verify(nom_u32(endian), |&n| n as usize == kinds)(block)?;
+        let (mut input, _) = verify(nom_u32(endian), |&n| n as usize == kinds).parse(block)?;
         let mut values = ValueProfDataRecord::default();
         for _ in 0..kinds {
             let (bytes, kind) =
-                verify(nom_u32(endian), |&k| (k as usize) < remaining_sites.len())(input)?;
+                verify(nom_u32(endian), |&k| (k as usize) < remaining_sites.len()).parse(input)?;
             // Each kind must appear once with the site count from the data record.
             let expected = std::mem::take(&mut remaining_sites[kind as usize]);
             let (bytes, n) =
-                verify(nom_u32(endian), |&n| n > 0 && n == u32::from(expected))(bytes)?;
+                verify(nom_u32(endian), |&n| n > 0 && n == u32::from(expected)).parse(bytes)?;
             let (bytes, counts) = take(n as usize)(bytes)?;
             (input, _) = take(get_num_padding_bytes(n.into()))(bytes)?;
 
@@ -654,6 +663,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pointer fields use the profile's width and byte order, even when they
+    /// differ from the host's.
+    #[test]
+    fn pointer_width_and_byte_order() {
+        let short = 0x12345678u32;
+        let long = 0x123456789abcdef0u64;
+        for (order, word, bytes) in [
+            (Endianness::Big, short.to_be_bytes(), long.to_be_bytes()),
+            (Endianness::Little, short.to_le_bytes(), long.to_le_bytes()),
+            (Endianness::Native, short.to_ne_bytes(), long.to_ne_bytes()),
+        ] {
+            let input = word.as_slice();
+            assert_eq!(u32::nom_parse_fn(order)(input), Ok((&input[4..], short)));
+            let input = bytes.as_slice();
+            assert_eq!(u64::nom_parse_fn(order)(input), Ok((&input[8..], long)));
+        }
+    }
 
     /// Raw indirect targets are process addresses. The same callees must be
     /// identifiable by name hash across runs, in their respective call sites.
