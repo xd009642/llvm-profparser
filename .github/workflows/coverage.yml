@@ -3,6 +3,10 @@ on:
   push:
     branches:
       - "*"
+
+permissions:
+  contents: read
+
 jobs:
   linux:
     runs-on: ubuntu-latest
@@ -13,14 +17,18 @@ jobs:
         target:
           - x86_64-unknown-linux-gnu
     steps:
-      - uses: actions/checkout@v2
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ matrix.version }}
-          override: true
           components: llvm-tools-preview
+      - run: cargo install --locked cargo-binutils@0.3.6
+      # Keep Tarpaulin unpinned to dogfood the latest crates.io release.
+      - run: cargo install cargo-tarpaulin
       - name: code-coverage
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
         run: |
-          cargo install cargo-binutils@0.3.6
-          cargo install cargo-tarpaulin
-          cargo tarpaulin --force-clean --exclude-files tests/data/* benches/* --follow-exec --coveralls ${{ secrets.CODECOV_TOKEN }} --engine llvm
+          cargo tarpaulin --force-clean --exclude-files tests/data/* benches/* --follow-exec --coveralls "$CODECOV_TOKEN" --engine llvm
