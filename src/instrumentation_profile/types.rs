@@ -346,10 +346,17 @@ impl InstrumentationProfile {
     ) -> std::io::Result<()> {
         if let Some(name) = record.name.as_ref() {
             if let Some(index) = self.record_key_lookup.get(&(name.clone(), record.hash)) {
-                if self.records[*index].record.counts.len() != record.record.counts.len() {
+                let existing = &self.records[*index].record;
+                if existing.counts.len() != record.record.counts.len() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         format!("counter count mismatch for function {name}"),
+                    ));
+                }
+                if existing.bitmap_bytes.len() != record.record.bitmap_bytes.len() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("bitmap size mismatch for function {name}"),
                     ));
                 }
             }
@@ -436,14 +443,15 @@ impl NamedInstrProfRecord {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct InstrProfRecord {
     pub counts: Vec<u64>,
+    /// MC/DC test vectors observed for this function, without section padding.
+    pub bitmap_bytes: Vec<u8>,
     pub data: Option<Box<ValueProfDataRecord>>,
 }
 
 impl InstrProfRecord {
     /// Adds counters and value observations, saturating counts on overflow.
-    /// A counter-count mismatch warns and leaves the record unchanged. A value-site
-    /// count mismatch warns and skips that value kind, retaining merged counters
-    /// and independently merging compatible kinds, as LLVM does.
+    /// Like LLVM, stop before adding counters if their lengths differ, or after
+    /// adding them if bitmap sizes differ. A value-site mismatch skips only that kind.
     pub fn merge(&mut self, other: &Self) {
         if self.counts.len() != other.counts.len() {
             warn!("counter count mismatch while merging profile records");
@@ -455,6 +463,14 @@ impl InstrProfRecord {
                 Some(s) => s,
                 None => u64::MAX, // TODO handle the warnings?
             };
+        }
+        if self.bitmap_bytes.len() != other.bitmap_bytes.len() {
+            warn!("bitmap size mismatch while merging profile records");
+            return;
+        }
+        // Each bit records whether a vector ever ran, independent of its frequency.
+        for (own, other) in self.bitmap_bytes.iter_mut().zip(&other.bitmap_bytes) {
+            *own |= other;
         }
         for kind in [ValueKind::IndirectCallTarget, ValueKind::MemOpSize] {
             let own = self.data.as_mut().map(|data| match kind {
@@ -719,6 +735,7 @@ mod tests {
     fn merge_value_site_count_mismatch_preserves_other_kinds() {
         let mut base = InstrProfRecord {
             counts: vec![2],
+            bitmap_bytes: Vec::new(),
             data: Some(Box::new(ValueProfDataRecord {
                 indirect_callsites: vec![vec![InstrProfValueData {
                     value: 100,
@@ -729,6 +746,7 @@ mod tests {
         };
         let other = InstrProfRecord {
             counts: vec![7],
+            bitmap_bytes: Vec::new(),
             data: Some(Box::new(ValueProfDataRecord {
                 indirect_callsites: vec![],
                 mem_op_sizes: vec![vec![InstrProfValueData {
@@ -745,14 +763,14 @@ mod tests {
 
         let mut absent = InstrProfRecord {
             counts: vec![13],
-            data: None,
+            ..Default::default()
         };
         absent.merge(&base);
         assert_eq!(absent.counts, [22]);
         assert!(absent.data.is_none());
         base.merge(&InstrProfRecord {
             counts: vec![17],
-            data: None,
+            ..Default::default()
         });
         assert_eq!(base.counts, [26]);
         let data = base
@@ -768,6 +786,7 @@ mod tests {
     fn merge_value_profile_sites_combines_matching_values() {
         let mut base = InstrProfRecord {
             counts: vec![10, 20],
+            bitmap_bytes: Vec::new(),
             data: Some(Box::new(ValueProfDataRecord {
                 indirect_callsites: vec![vec![
                     InstrProfValueData { value: 1, count: 1 },
@@ -787,6 +806,7 @@ mod tests {
         };
         let other = InstrProfRecord {
             counts: vec![5, 7],
+            bitmap_bytes: Vec::new(),
             data: Some(Box::new(ValueProfDataRecord {
                 indirect_callsites: vec![vec![
                     InstrProfValueData { value: 2, count: 5 },
@@ -846,7 +866,7 @@ mod tests {
             hash: Some(hash),
             record: InstrProfRecord {
                 counts: counts.to_vec(),
-                data: None,
+                ..Default::default()
             },
         }
     }
@@ -1041,6 +1061,29 @@ mod tests {
             existing.find_record_by_hashes(hash, 2),
             Some(&record(2, &[4, 5]))
         );
+    }
+
+    /// As in llvm-profdata, an in-memory size mismatch preserves the destination
+    /// bitmap and adds counters. Checked merges must diagnose the incompatible layout.
+    #[test]
+    fn incompatible_bitmap_sizes() {
+        for bitmap in [vec![], vec![2, 4]] {
+            let mut first = record(7, &[5]);
+            first.record.bitmap_bytes = vec![1];
+            let mut second = record(7, &[6]);
+            second.record.bitmap_bytes = bitmap;
+            let mut merged = first.record.clone();
+            merged.merge(&second.record);
+            assert_eq!(merged.counts, [11]);
+            assert_eq!(merged.bitmap_bytes, [1]);
+
+            let mut profile = InstrumentationProfile::default();
+            profile.push_record(first);
+            profile.push_record(second);
+            let err = profile.normalize().expect_err("mismatched bitmap sizes");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("bitmap size mismatch"));
+        }
     }
 
     /// LLVM's counter-mismatch fixture is displayable but cannot be merged safely.

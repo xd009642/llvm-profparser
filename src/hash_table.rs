@@ -43,6 +43,14 @@ fn read_key(input: &[u8], key_len: usize) -> ParseResult<'_, Cow<'_, str>> {
     }
 }
 
+// Indexed v14 stores the bitmap and uniformity bits as separate word-aligned arrays.
+fn read_packed_bytes(input: &[u8]) -> ParseResult<'_, &[u8]> {
+    let (input, len) = map_res(le_u64, usize::try_from).parse(input)?;
+    let (input, bytes) = take(len)(input)?;
+    let (input, _) = take(len.next_multiple_of(8) - len)(input)?;
+    Ok((input, bytes))
+}
+
 fn read_record(version: u64, input: &[u8]) -> ParseResult<'_, (u64, InstrProfRecord)> {
     let (input, hash) = le_u64(input)?;
     let (input, counts_len) = map_res(le_u64, usize::try_from).parse(input)?;
@@ -55,23 +63,30 @@ fn read_record(version: u64, input: &[u8]) -> ParseResult<'_, (u64, InstrProfRec
     }
     let (mut input, counts) = count(le_u64, counts_len).parse(input)?;
 
-    if version >= 14 {
-        // The bitmap and uniformity bits are packed byte arrays padded to word boundaries.
-        for _ in 0..2 {
-            let (bytes, len) = map_res(le_u64, usize::try_from).parse(input)?;
-            (input, _) = take(len.div_ceil(8).saturating_mul(8))(bytes)?;
-        }
+    let bitmap_bytes = if version >= 14 {
+        let (bytes, bitmap) = read_packed_bytes(input)?;
+        (input, _) = read_packed_bytes(bytes)?; // Uniformity bits
+        bitmap.to_vec()
     } else if version >= 11 {
         // Older bitmaps store each byte in a separate word.
         let (bytes, len) = map_res(le_u64, usize::try_from).parse(input)?;
-        (input, _) = take(len.saturating_mul(8))(bytes)?;
-    }
+        let (rest, bitmap) = count(map_res(le_u64, u8::try_from), len).parse(bytes)?;
+        input = rest;
+        bitmap
+    } else {
+        Vec::new()
+    };
     if version >= 3 {
         // TotalSize includes the eight-byte value profile header, even with no value kinds.
         let (_, total_size) = verify(le_u32, |size: &u32| *size >= 8).parse(input)?;
         (input, _) = take(total_size as usize)(input)?;
     }
-    Ok((input, (hash, InstrProfRecord { counts, data: None })))
+    let record = InstrProfRecord {
+        counts,
+        bitmap_bytes,
+        data: None,
+    };
+    Ok((input, (hash, record)))
 }
 
 impl HashTable {
@@ -143,5 +158,32 @@ impl HashTable {
             remaining = bytes;
         }
         Ok((remaining, num_entries))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An indexed record ends with a value profile after all padded arrays.
+    /// Neither uniformity bits nor alignment bytes are MC/DC observations.
+    #[test]
+    fn indexed_bitmap_layouts() {
+        for version in 11..=14 {
+            let mut words = vec![42u64, 1, 5, 3];
+            if version < 14 {
+                words.extend([0x80, 0, 0x29]);
+            } else {
+                words.extend([0x290080, 2, 0xabcd]);
+            }
+            words.push(8); // empty value profile
+            let bytes: Vec<_> = words.into_iter().flat_map(u64::to_le_bytes).collect();
+            let (rest, (_, record)) = read_record(version, &bytes).expect("valid indexed record");
+            assert_eq!(record.bitmap_bytes, [0x80, 0, 0x29]);
+            assert!(rest.is_empty());
+            for end in 32..bytes.len() {
+                assert!(read_record(version, &bytes[..end]).is_err());
+            }
+        }
     }
 }

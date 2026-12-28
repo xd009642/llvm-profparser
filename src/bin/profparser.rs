@@ -343,17 +343,24 @@ impl MergeCommand {
             return Ok(merged);
         }
 
-        // In-memory merge only warns about incompatible counters. File merges
+        // In-memory merge only warns about incompatible layouts. File merges
         // must reject a mismatched layout for the same structural version.
         let mut layouts = FxHashMap::default();
         let mut check_layouts = |profile: &InstrumentationProfile| -> Result<()> {
             for record in profile.records() {
                 if let Some(name) = &record.name {
-                    let len = record.counts().len();
-                    let previous = layouts.entry((name.clone(), record.hash)).or_insert(len);
+                    let counters = record.counts().len();
+                    let bitmap = record.record.bitmap_bytes.len();
+                    let previous = layouts
+                        .entry((name.clone(), record.hash))
+                        .or_insert((counters, bitmap));
                     ensure!(
-                        *previous == len,
+                        previous.0 == counters,
                         "counter count mismatch for function {name}"
+                    );
+                    ensure!(
+                        previous.1 == bitmap,
+                        "bitmap size mismatch for function {name}"
                     );
                 }
             }
@@ -426,6 +433,13 @@ fn write_text_profile(profile: &InstrumentationProfile, output: impl Write) -> R
         writeln!(out, "{name}\n{hash}\n{}", function.counts().len())?;
         for count in function.counts() {
             writeln!(out, "{count}")?;
+        }
+        let bitmap = &function.record.bitmap_bytes;
+        if !bitmap.is_empty() {
+            writeln!(out, "${}", bitmap.len())?;
+            for byte in bitmap {
+                writeln!(out, "{byte:#x}")?;
+            }
         }
         if let Some(data) = &function.record.data {
             write_value_sites(&mut out, data, &profile.symtab)?;
