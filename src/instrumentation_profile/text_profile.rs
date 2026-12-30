@@ -3,12 +3,13 @@ use crate::instrumentation_profile::{InstrProfReader, ParseResult};
 use nom::branch::alt;
 use nom::bytes::{is_a, tag, take_while1};
 use nom::character::complete::{line_ending, not_line_ending, u64 as decimal_u64};
-use nom::combinator::{eof, map_res, value};
+use nom::combinator::{eof, map_opt, map_res, value};
 use nom::error::{ErrorKind, ParseError};
 use nom::multi::{many0, many0_count};
 use nom::sequence::*;
 use nom::{AsChar, Err, Parser};
 use nom_language::error::VerboseError;
+use std::convert::TryFrom;
 use std::io::Read;
 use std::sync::Arc;
 
@@ -86,6 +87,43 @@ fn read_digit(s: &[u8]) -> ParseResult<'_, u64> {
         read_hexadecimal,
     ))
     .parse_complete(s)
+}
+
+// LLVM auto-detects the radix for both the bitmap length and each byte.
+fn bitmap_number(input: &[u8]) -> ParseResult<'_, u64> {
+    let line = terminated(not_line_ending, alt((line_ending, eof)));
+    map_opt(line, |line: &[u8]| {
+        let (radix, digits) = match line.trim_ascii() {
+            [b'0', b'x' | b'X', digits @ ..] => (16, digits),
+            [b'0', b'b' | b'B', digits @ ..] => (2, digits),
+            [b'0', b'o', digits @ ..] => (8, digits),
+            [b'0', digits @ ..] if !digits.is_empty() => (8, digits),
+            digits => (10, digits),
+        };
+        if digits.starts_with(b"+") {
+            return None;
+        }
+        u64::from_str_radix(std::str::from_utf8(digits).ok()?, radix).ok()
+    })
+    .parse_complete(input)
+}
+
+fn read_bitmap(input: &[u8]) -> ParseResult<'_, Vec<u8>> {
+    let Some(length) = input.strip_prefix(b"$") else {
+        return Ok((input, Vec::new()));
+    };
+    // Older profiles can have a dollar-prefixed symbol (e.g. Swift) here.
+    // Commit to parsing numeric declarations so malformed lengths still fail.
+    if !matches!(
+        length.trim_ascii_start().first(),
+        Some(b'0'..=b'9' | b'+' | b'-') | None
+    ) {
+        return Ok((input, Vec::new()));
+    }
+    let (input, len) = map_res(bitmap_number, usize::try_from).parse(length)?;
+    let (input, _) = skip_to_content(input)?;
+    let byte = terminated(map_res(bitmap_number, u8::try_from), skip_to_content);
+    nom::multi::count(byte, len).parse(input)
 }
 
 fn indirect_value_site(s: &[u8]) -> ParseResult<'_, (&str, u64)> {
@@ -215,9 +253,11 @@ impl InstrProfReader for TextInstrProf {
                     }
                 }
             }
-            let (bytes, data) = read_value_profile_data(input, &mut result.symtab)?;
+            let (bytes, bitmap_bytes) = read_bitmap(input)?;
+            let (bytes, data) = read_value_profile_data(bytes, &mut result.symtab)?;
             let record = InstrProfRecord {
                 counts: counters,
+                bitmap_bytes,
                 data,
             };
             let name = std::str::from_utf8(name).map(Arc::<str>::from).ok();
@@ -283,6 +323,51 @@ impl InstrProfReader for TextInstrProf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// LLVM 17 text profiles can have consecutive Swift symbols. The second
+    /// dollar sign starts a function name even immediately after a counter.
+    #[test]
+    fn swift_symbols_after_counters() {
+        let input = b"$s4demo3baryyF\n7\n1\n1\n$s4demo3fooyyF\n8\n1\n2\n$ 1\n0x4\n";
+        let profile = crate::parse_bytes(input).expect("two Swift symbols");
+        let bar = profile.find_record_by_name("$s4demo3baryyF").expect("bar");
+        let foo = profile.find_record_by_name("$s4demo3fooyyF").expect("foo");
+        assert!(bar.record.bitmap_bytes.is_empty());
+        assert_eq!(foo.counts(), [2]);
+        assert_eq!(foo.record.bitmap_bytes, [4]);
+    }
+
+    /// A bitmap ends before the value sites and belongs only to this record.
+    #[test]
+    fn bitmap_precedes_value_sites() {
+        let input = b"foo\n1\n1\n5\n# Num Bitmap Bytes:\n$0x4\n# Bitmap Byte Values:\n\
+                      0xFF\n0b11\n010\n10\n\n1\n1\n1\n1\n8:3\nbar\n2\n1\n4\n";
+        let profile = crate::parse_bytes(input).expect("bitmap and memory profile");
+        let foo = &profile.find_record_by_name("foo").expect("foo").record;
+        assert_eq!(foo.bitmap_bytes, [255, 3, 8, 10]);
+        let sites = &foo.data.as_ref().expect("value profile").mem_op_sizes;
+        let observation = &sites[0][0];
+        assert_eq!((observation.value, observation.count), (8, 3));
+        let bar = &profile.find_record_by_name("bar").expect("bar").record;
+        assert!(bar.bitmap_bytes.is_empty());
+    }
+
+    /// Invalid lengths or bytes cannot be silently truncated to a partial bitmap.
+    #[test]
+    fn malformed_text_bitmaps() {
+        for bitmap in [
+            "$",
+            "$8.9\n1\n1\n1",
+            "$2\n1",
+            "$1\n256",
+            "$1\n0x100",
+            "$1\n0x1g",
+            "$1\n0x10000000000000000",
+        ] {
+            let text = format!("foo\n1\n1\n5\n{bitmap}");
+            assert!(crate::parse_bytes(text.as_bytes()).is_err(), "{}", bitmap);
+        }
+    }
 
     #[test]
     fn parse_header() {

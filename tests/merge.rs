@@ -127,3 +127,50 @@ fn output_errors_fail_the_command() {
         .status;
     assert!(!status.success());
 }
+
+/// A weighted run contributes each observed MC/DC vector once. The bitmap
+/// belongs between the counters and value sites in the merged text profile.
+#[test]
+fn merge_round_trips_bitmaps() {
+    let dir = std::env::temp_dir().join(format!("profparser-bitmap-{}", std::process::id()));
+    fs::create_dir(&dir).expect("create bitmap test directory");
+    let a = dir.join("a.proftext");
+    let b = dir.join("b.proftext");
+    fs::write(&a, "foo\n7\n1\n5\n$2\n0x29\n0x4\n1\n1\n1\n1\n8:3\n").expect("first profile");
+    fs::write(&b, "foo\n7\n1\n6\n$2\n0x25\n0x8\n1\n1\n1\n1\n8:2\n").expect("second profile");
+
+    let merge = |weighted| {
+        let mut cmd = Command::new(cargo_bin!("profparser"));
+        cmd.args(["merge", "-o", "-", "-i"]).arg(&a);
+        if weighted {
+            cmd.arg("--weighted-input")
+                .arg(format!("3,{}", b.display()));
+        } else {
+            cmd.arg("-i").arg(&b);
+        }
+        cmd.output().expect("run merge")
+    };
+    let ordinary = merge(false);
+    let weighted = merge(true);
+    fs::write(&b, "foo\n7\n1\n6\n$1\n0x25\n").expect("incompatible profile");
+    let mismatches = [merge(false), merge(true)];
+    fs::remove_dir_all(&dir).expect("remove bitmap test directory");
+
+    for (output, count, observations) in [(ordinary, 11, 5), (weighted, 23, 9)] {
+        assert!(output.status.success(), "{:?}", output);
+        let profile = parse_bytes(&output.stdout).expect("parse merged text");
+        let foo = &profile
+            .find_record_by_name("foo")
+            .expect("merged foo")
+            .record;
+        assert_eq!(foo.counts, [count]);
+        assert_eq!(foo.bitmap_bytes, [0x2d, 0x0c]);
+        let data = foo.data.as_ref().expect("memory profile");
+        assert_eq!(data.mem_op_sizes[0][0].count, observations);
+    }
+    for output in mismatches {
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("bitmap size mismatch"));
+        assert!(output.stdout.is_empty());
+    }
+}

@@ -22,6 +22,9 @@ pub enum ProfileFormat {
     Gcc,
 }
 
+/// Merge files using [`InstrumentationProfile::try_merge`] layout checks.
+/// Text files omit the MC/DC encoding, so callers must ensure their bitmaps
+/// are compatible with the other inputs.
 pub fn merge_profiles<T>(files: &[T]) -> std::io::Result<InstrumentationProfile>
 where
     T: AsRef<Path>,

@@ -1253,7 +1253,7 @@ mod tests {
                 hash: Some(hash),
                 record: InstrProfRecord {
                     counts: vec![count],
-                    data: None,
+                    ..Default::default()
                 },
             });
         }

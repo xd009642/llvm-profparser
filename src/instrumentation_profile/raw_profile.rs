@@ -360,7 +360,14 @@ where
             }
             let (counter_section, bytes) = bytes.split_at(header.counters_len as usize * width);
             let (bytes, _) = take(header.padding_bytes_after_counters as usize)(bytes)?;
-            input = bytes;
+            if header.num_bitmap_bytes > bytes.len() as u64 {
+                return Err(Err::Failure(VerboseError::from_error_kind(
+                    bytes,
+                    ErrorKind::Eof,
+                )));
+            }
+            let (bitmap_section, bytes) = bytes.split_at(header.num_bitmap_bytes as usize);
+            let (bytes, _) = take(header.padding_bytes_after_bitmap_bytes as usize)(bytes)?;
 
             let mut counters = Vec::with_capacity(data_section.len());
             for (data, data_offset) in &data_section {
@@ -379,42 +386,42 @@ where
                         ErrorKind::Satisfy,
                     )));
                 }
-                let (_, record) =
+                let (_, mut record) =
                     Self::read_raw_counts(&header, data, &counter_section[offset as usize..])?;
+                if data.num_bitmap_bytes != 0 {
+                    result.bitmap_encoding = Some(if version_num == 9 {
+                        BitmapEncoding::TruthTable
+                    } else {
+                        BitmapEncoding::Compact
+                    });
+                    // BitmapPtr is relative to this record, BitmapDelta to the first.
+                    // Functions without MC/DC have no usable pointer.
+                    let ptr = data
+                        .bitmap_ptr
+                        .expect("bitmap size and pointer introduced together");
+                    let delta = header.bitmap_delta.wrapping_sub(*data_offset as u64);
+                    let offset = ptr.into().wrapping_sub(delta);
+                    let len = u64::from(data.num_bitmap_bytes);
+                    if offset.saturating_add(len) > header.num_bitmap_bytes {
+                        return Err(Err::Failure(VerboseError::from_error_kind(
+                            bitmap_section,
+                            ErrorKind::Verify,
+                        )));
+                    }
+                    record.bitmap_bytes =
+                        bitmap_section[offset as usize..][..len as usize].to_vec();
+                }
                 debug!("Read counter record {:?}", record);
                 counters.push(record);
             }
 
-            // compiler-rt writes the body as: data, PaddingBytesBeforeCounters, counters,
-            // PaddingBytesAfterCounters, bitmap, PaddingBytesAfterBitmapBytes, uniform counters,
-            // PaddingBytesAfterUniformCounters, names (see the IOVec list in
-            // lprofWriteDataImpl, compiler-rt/lib/profile/InstrProfilingWriter.c).
-            //
-            // The take above stops at the end of PaddingBytesAfterCounters, so everything
-            // between there and the names section has to be stepped over explicitly.
-            // Otherwise the names parser starts reading inside the bitmap or the uniform
-            // counter data and produces garbage symbol names.
-            //
-            // Both sections are zero-sized in the common case, which is why this went
-            // unnoticed: the bitmap is only populated for MC/DC instrumentation, and
-            // NumUniformCounters is 0 unless the uniform counter section is emitted. The
-            // arithmetic below is a no-op in that case.
+            // Raw v11 places uniform counters between the padded bitmap and the names.
             let uniform_counters_size =
-                (header.num_uniform_counters as usize).saturating_mul(std::mem::size_of::<u64>());
-            let pre_names_sections = (header.num_bitmap_bytes as usize)
-                .saturating_add(header.padding_bytes_after_bitmap_bytes as usize)
-                .saturating_add(uniform_counters_size)
-                .saturating_add(header.padding_bytes_after_uniform_counters as usize);
-            if pre_names_sections > 0 {
-                debug!(
-                    "Skipping {} bytes of bitmap and uniform counter data before names",
-                    pre_names_sections
-                );
-                let (bytes, _) = take(pre_names_sections)(input)?;
-                input = bytes;
-            }
+                (header.num_uniform_counters as usize).saturating_mul(size_of::<u64>());
+            let (bytes, _) = take(uniform_counters_size)(bytes)?;
+            let (bytes, _) = take(header.padding_bytes_after_uniform_counters as usize)(bytes)?;
 
-            let (bytes, mut names_section) = take(header.names_len as usize)(input)?;
+            let (bytes, mut names_section) = take(header.names_len as usize)(bytes)?;
             // The linker can reorder records independently of the names, even
             // when both sections have the same number of entries. NameRef uses
             // the first eight MD5 bytes as a little-endian u64 on every target.
@@ -943,6 +950,41 @@ mod tests {
         }
         bytes.extend_from_slice(b"\x03\x00a\x01b\x00\x00\x00");
         bytes
+    }
+
+    /// The bitmap is ordered b, a even though the 32-bit data records are a, b.
+    /// The bytes retain their order on a big-endian target.
+    #[test]
+    fn raw_bitmaps_follow_relative_pointers() {
+        // LLVM 18 raw v9, two 48-byte records, two counters and three bitmap bytes.
+        let mut bytes = Vec::new();
+        for word in [u32::MAGIC, 9, 0, 2, 0, 2, 0, 3, 5, 5, 96, 112, 0, 1] {
+            bytes.extend(word.to_be_bytes());
+        }
+        for (name, counter, bitmap, len) in [("a", 96u32, 113, 2), ("b", 104 - 48, 112 - 48, 1)] {
+            bytes.extend(compute_hash(name).to_be_bytes());
+            bytes.extend(7u64.to_be_bytes());
+            for word in [counter, bitmap, 0, 0, 1, 0, len, 0] {
+                bytes.extend(word.to_be_bytes());
+            }
+        }
+        bytes.extend(2u64.to_be_bytes());
+        bytes.extend(3u64.to_be_bytes());
+        bytes.extend([0x80, 0x29, 0x04, 0, 0, 0, 0, 0]);
+        bytes.extend(b"\x03\x00a\x01b\0\0\0");
+
+        let profile = crate::parse_bytes(&bytes).expect("valid MC/DC profile");
+        let a = profile.find_record_by_name("a").expect("record a");
+        let b = profile.find_record_by_name("b").expect("record b");
+        assert_eq!(a.record.bitmap_bytes, [0x29, 0x04]);
+        assert_eq!(b.record.bitmap_bytes, [0x80]);
+
+        // Move a's two-byte range before the bitmap or into its padding.
+        let ptr = 14 * 8 + 16 + 4;
+        for invalid in [111u32, 114] {
+            bytes[ptr..ptr + 4].copy_from_slice(&invalid.to_be_bytes());
+            assert!(crate::parse_bytes(&bytes).is_err());
+        }
     }
 
     /// Linkers may place counter groups in a different order from the data records.

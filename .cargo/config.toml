@@ -1,0 +1,3 @@
+[resolver]
+# Fresh checkouts have no Cargo.lock, so prefer dependencies that support our MSRV.
+incompatible-rust-versions = "fallback"

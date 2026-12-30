@@ -193,6 +193,13 @@ impl InstrProfReader for IndexedInstrProf {
         profile.reserve_records(table.0.len());
         profile.symtab.names.reserve(table.0.len());
         for ((hash, name_hash, name), v) in &table.0 {
+            if !v.bitmap_bytes.is_empty() {
+                profile.bitmap_encoding = Some(if header.version() == 11 {
+                    BitmapEncoding::TruthTable
+                } else {
+                    BitmapEncoding::Compact
+                });
+            }
             let record = NamedInstrProfRecord {
                 name: Some(name.clone()),
                 name_hash: Some(*name_hash),
