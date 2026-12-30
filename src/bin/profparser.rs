@@ -3,7 +3,6 @@ use clap::Parser;
 use llvm_profparser::instrumentation_profile::summary::*;
 use llvm_profparser::instrumentation_profile::types::*;
 use llvm_profparser::*;
-use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::fs::File;
@@ -18,6 +17,12 @@ pub enum Command {
         #[command(flatten)]
         show: ShowCommand,
     },
+    /// Merge instrumentation profiles into LLVM text format.
+    ///
+    /// Text inputs do not identify the MC/DC encoding. Use inputs from the
+    /// same encoding generation (LLVM 18 or LLVM 19+). This command preserves
+    /// all bitmap bytes, but llvm-profdata 18 and 23 cannot read text profiles
+    /// with 256 or more bitmap bytes in a single function.
     Merge {
         #[command(flatten)]
         merge: MergeCommand,
@@ -339,40 +344,11 @@ impl MergeCommand {
             "No input files selected. See merge --help"
         );
         let mut merged = merge_profiles(&self.input)?;
-        if self.weighted_input.is_empty() {
-            return Ok(merged);
-        }
-
-        // In-memory merge only warns about incompatible layouts. File merges
-        // must reject a mismatched layout for the same structural version.
-        let mut layouts = FxHashMap::default();
-        let mut check_layouts = |profile: &InstrumentationProfile| -> Result<()> {
-            for record in profile.records() {
-                if let Some(name) = &record.name {
-                    let counters = record.counts().len();
-                    let bitmap = record.record.bitmap_bytes.len();
-                    let previous = layouts
-                        .entry((name.clone(), record.hash))
-                        .or_insert((counters, bitmap));
-                    ensure!(
-                        previous.0 == counters,
-                        "counter count mismatch for function {name}"
-                    );
-                    ensure!(
-                        previous.1 == bitmap,
-                        "bitmap size mismatch for function {name}"
-                    );
-                }
-            }
-            Ok(())
-        };
-        check_layouts(&merged)?;
         for (weight, path) in &self.weighted_input {
             let input = parse(path)?;
-            check_layouts(&input)?;
             // Merge once to carry over profile metadata, then add the remaining
             // contributions in one pass regardless of the weight.
-            merged.merge(&input);
+            merged.try_merge(&input)?;
             if *weight > 1 {
                 for record in input.records() {
                     let mut extra = record.clone();
@@ -574,6 +550,20 @@ mod tests {
         ])
         .expect_err("different counter layouts for foo");
         assert!(error.to_string().contains("counter count mismatch"));
+    }
+
+    /// Weighted inputs must reject incompatible MC/DC encodings even if both
+    /// bitmaps have the same size and no ordinary input supplied a version.
+    #[test]
+    fn incompatible_weighted_bitmaps_are_rejected() {
+        let error = merge_inputs(&[
+            "--weighted-input",
+            "2,tests/data/profdata/misc/either18.profdata",
+            "--weighted-input",
+            "3,tests/data/profdata/misc/either23.profraw",
+        ])
+        .expect_err("different bitmap encodings");
+        assert!(error.to_string().contains("bitmap encoding"));
     }
 
     /// A weight scales observation counts and leaves the observed memory sizes intact.

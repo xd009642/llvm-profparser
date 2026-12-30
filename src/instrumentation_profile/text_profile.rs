@@ -109,10 +109,18 @@ fn bitmap_number(input: &[u8]) -> ParseResult<'_, u64> {
 }
 
 fn read_bitmap(input: &[u8]) -> ParseResult<'_, Vec<u8>> {
-    let Some(input) = input.strip_prefix(b"$") else {
+    let Some(length) = input.strip_prefix(b"$") else {
         return Ok((input, Vec::new()));
     };
-    let (input, len) = map_res(bitmap_number, usize::try_from).parse(input)?;
+    // Older profiles can have a dollar-prefixed symbol (e.g. Swift) here.
+    // Commit to parsing numeric declarations so malformed lengths still fail.
+    if !matches!(
+        length.trim_ascii_start().first(),
+        Some(b'0'..=b'9' | b'+' | b'-') | None
+    ) {
+        return Ok((input, Vec::new()));
+    }
+    let (input, len) = map_res(bitmap_number, usize::try_from).parse(length)?;
     let (input, _) = skip_to_content(input)?;
     let byte = terminated(map_res(bitmap_number, u8::try_from), skip_to_content);
     nom::multi::count(byte, len).parse(input)
@@ -316,6 +324,19 @@ impl InstrProfReader for TextInstrProf {
 mod tests {
     use super::*;
 
+    /// LLVM 17 text profiles can have consecutive Swift symbols. The second
+    /// dollar sign starts a function name even immediately after a counter.
+    #[test]
+    fn swift_symbols_after_counters() {
+        let input = b"$s4demo3baryyF\n7\n1\n1\n$s4demo3fooyyF\n8\n1\n2\n$ 1\n0x4\n";
+        let profile = crate::parse_bytes(input).expect("two Swift symbols");
+        let bar = profile.find_record_by_name("$s4demo3baryyF").expect("bar");
+        let foo = profile.find_record_by_name("$s4demo3fooyyF").expect("foo");
+        assert!(bar.record.bitmap_bytes.is_empty());
+        assert_eq!(foo.counts(), [2]);
+        assert_eq!(foo.record.bitmap_bytes, [4]);
+    }
+
     /// A bitmap ends before the value sites and belongs only to this record.
     #[test]
     fn bitmap_precedes_value_sites() {
@@ -336,6 +357,7 @@ mod tests {
     fn malformed_text_bitmaps() {
         for bitmap in [
             "$",
+            "$8.9\n1\n1\n1",
             "$2\n1",
             "$1\n256",
             "$1\n0x100",

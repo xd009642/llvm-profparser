@@ -108,9 +108,19 @@ impl fmt::Display for InstrumentationLevel {
     }
 }
 
+// LLVM 18 indexes the truth table, while LLVM 19+ numbers short-circuit
+// paths. Raw and indexed versions overlap, so only the reader can tell.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum BitmapEncoding {
+    TruthTable,
+    Compact,
+}
+
 #[derive(Debug, Default, Clone, Eq, PartialEq)]
 pub struct InstrumentationProfile {
     pub(crate) version: Option<u64>,
+    // Text profiles and profiles without bitmaps impose no encoding.
+    pub(crate) bitmap_encoding: Option<BitmapEncoding>,
     pub(crate) has_csir: bool,
     pub(crate) is_ir: bool,
     pub(crate) is_entry_first: bool,
@@ -250,7 +260,16 @@ impl InstrumentationProfile {
         self.fn_entry_only
     }
 
-    fn merge_metadata(&mut self, other: &Self) {
+    fn merge_metadata(&mut self, other: &Self) -> std::io::Result<()> {
+        if let (Some(own), Some(incoming)) = (self.bitmap_encoding, other.bitmap_encoding) {
+            if own != incoming {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "incompatible MC/DC bitmap encodings (LLVM 18 and LLVM 19+)",
+                ));
+            }
+        }
+        self.bitmap_encoding = self.bitmap_encoding.or(other.bitmap_encoding);
         // Text profiles can specify an instrumentation level without a format version.
         self.version = self.version.or(other.version);
         if self.is_empty() {
@@ -261,10 +280,16 @@ impl InstrumentationProfile {
             self.fn_entry_only |= other.fn_entry_only;
             self.memory_profiling |= other.memory_profiling;
         }
+        Ok(())
     }
 
+    /// Merge compatible profiles, warning and skipping the incoming profile
+    /// if its MC/DC encoding conflicts. Use [`Self::try_merge`] to handle errors.
     pub fn merge(&mut self, other: &Self) {
-        self.merge_metadata(other);
+        if let Err(error) = self.merge_metadata(other) {
+            warn!("Skipping profile during merge: {error}");
+            return;
+        }
         for func in &other.records {
             self.merge_record(func);
             self.merge_target_names(func, &other.symtab);
@@ -305,6 +330,7 @@ impl InstrumentationProfile {
 
     /// Match by name and structural hash. A name hash is only needed for symbol lookup.
     /// Keep unresolved records separate because their counters cannot be matched by name.
+    /// The caller must ensure compatible MC/DC encodings for individual records.
     pub fn merge_record(&mut self, record: &NamedInstrProfRecord) {
         if let Some(name) = &record.name {
             if let Some(hash) = record.name_hash {
@@ -330,8 +356,18 @@ impl InstrumentationProfile {
                 .count()
     }
 
-    pub(crate) fn try_merge(&mut self, other: &Self) -> std::io::Result<()> {
-        self.merge_metadata(other);
+    /// Merge records by function name and structural hash, adding counters and
+    /// combining observed MC/DC vectors. Text profiles carry no encoding, so
+    /// callers must ensure their bitmaps use the same encoding as the other inputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::ErrorKind::InvalidData`] before changing the profile if
+    /// known MC/DC encodings conflict. A counter count or bitmap size mismatch
+    /// also returns this error, but metadata and earlier records may already
+    /// have been merged.
+    pub fn try_merge(&mut self, other: &Self) -> std::io::Result<()> {
+        self.merge_metadata(other)?;
         for record in &other.records {
             self.try_merge_record(record)?;
             self.merge_target_names(record, &other.symtab);
@@ -450,6 +486,8 @@ pub struct InstrProfRecord {
 
 impl InstrProfRecord {
     /// Adds counters and value observations, saturating counts on overflow.
+    /// Bitmaps are ORed together and must use the same encoding. Use
+    /// [`InstrumentationProfile::try_merge`] to check the source formats.
     /// Like LLVM, stop before adding counters if their lengths differ, or after
     /// adding them if bitmap sizes differ. A value-site mismatch skips only that kind.
     pub fn merge(&mut self, other: &Self) {
@@ -1061,6 +1099,55 @@ mod tests {
             existing.find_record_by_hashes(hash, 2),
             Some(&record(2, &[4, 5]))
         );
+    }
+
+    /// Clang 18 and 23 instrumented `int either(int a, int b) { return a || b; }`
+    /// with -fprofile-instr-generate -fcoverage-mapping -fcoverage-mcdc at -O0.
+    /// Each run called either(1, 0) once. Matching llvm-profdata versions report
+    /// 0x02 and 0x01 respectively. Combining them invents a false outcome.
+    #[test]
+    fn merge_requires_compatible_bitmap_encodings() {
+        let legacy = "tests/data/profdata/misc/either18.profraw";
+        let legacy_indexed = "tests/data/profdata/misc/either18.profdata";
+        let compact = "tests/data/profdata/misc/either23.profraw";
+        let compact_indexed = "tests/data/profdata/misc/either23.profdata";
+
+        for (raw, indexed, byte) in [(legacy, legacy_indexed, 2), (compact, compact_indexed, 1)] {
+            let merged = crate::merge_profiles(&[raw, indexed]).expect("same encoding");
+            let either = merged.find_record_by_name("either").expect("merged either");
+            assert_eq!(either.counts(), [2, 0, 0]);
+            assert_eq!(either.record.bitmap_bytes, [byte]);
+        }
+
+        // Indexed v11 and raw v11 have the same version number but different encodings.
+        for paths in [[legacy_indexed, compact], [compact_indexed, legacy]] {
+            let error = crate::merge_profiles(&paths).expect_err("different bitmap encodings");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("bitmap encoding"));
+        }
+    }
+
+    /// An intervening text profile can contribute observations but cannot
+    /// erase the encoding established by the first binary profile.
+    #[test]
+    fn text_merge_preserves_known_bitmap_encoding() {
+        let mut profile =
+            crate::parse("tests/data/profdata/misc/either18.profraw").expect("LLVM 18 profile");
+        let text =
+            crate::parse_bytes(b"either\n1551\n3\n1\n1\n1\n$1\n0x1\n").expect("text profile");
+        profile.try_merge(&text).expect("compatible text input");
+        let either = profile.find_record_by_name("either").expect("either");
+        assert_eq!(either.record.bitmap_bytes, [3]);
+
+        let compact =
+            crate::parse("tests/data/profdata/misc/either23.profraw").expect("LLVM 23 profile");
+        let before = profile.clone();
+        profile
+            .try_merge(&compact)
+            .expect_err("incompatible encoding");
+        assert_eq!(profile, before);
+        profile.merge(&compact);
+        assert_eq!(profile, before);
     }
 
     /// As in llvm-profdata, an in-memory size mismatch preserves the destination

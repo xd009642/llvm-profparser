@@ -389,6 +389,11 @@ where
                 let (_, mut record) =
                     Self::read_raw_counts(&header, data, &counter_section[offset as usize..])?;
                 if data.num_bitmap_bytes != 0 {
+                    result.bitmap_encoding = Some(if version_num == 9 {
+                        BitmapEncoding::TruthTable
+                    } else {
+                        BitmapEncoding::Compact
+                    });
                     // BitmapPtr is relative to this record, BitmapDelta to the first.
                     // Functions without MC/DC have no usable pointer.
                     let ptr = data
